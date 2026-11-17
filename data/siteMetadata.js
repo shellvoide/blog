@@ -3,13 +3,14 @@ const siteMetadata = {
   title: 'Shellvoide Blog - AI-Powered Cybersecurity, Compliance & Penetration Testing',
   author: 'Shellvoide',
   headerTitle: 'Shellvoide Blog',
-  description: 'The Shellvoide security blog: AI-driven penetration testing, vulnerability research, and application security insights from the team behind KLUE.',
+  description:
+    'The Shellvoide security blog: AI-driven penetration testing, vulnerability research, and application security insights from the team behind KLUE.',
   language: 'en-us',
   theme: 'light', // system, dark or light
   siteUrl: 'https://shellvoide.com/blog',
   siteRepo: 'https://github.com/shellvoide/blog',
   siteLogo: `${process.env.BASE_PATH || ''}/static/images/logo.png`,
-  socialBanner: '/static/images/twitter-card.png',
+  socialBanner: '/static/images/og-image.png', // 1200x630, same image as the landing page
   // mastodon: 'https://mastodon.social/@mastodonuser',
   email: 'info@shellvoide.com',
   github: 'https://github.com/shellvoide',
