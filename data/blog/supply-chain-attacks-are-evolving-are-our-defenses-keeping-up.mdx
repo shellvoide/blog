@@ -1,0 +1,351 @@
+---
+title: 'Supply Chain Attacks Are Evolving. Are Our Defenses Keeping Up?'
+summary: "Attackers no longer need to break your software when they can borrow the trust you place in someone else's. Through two documented incidents, the 3CX compromise and TeamPCP's hijacking of the Trivy scanner, we examine how vendor trust and security-tool trust failed in different ways, why point-in-time controls missed both, how AI is changing the picture on two separate fronts, and what proactive defense looks like in practice."
+date: '2026-11-25'
+lastmod: '2026-11-26'
+authors: ['appsec-research']
+tags:
+  [
+    'shellvoide-blog',
+    'supply-chain-security',
+    'third-party-risk',
+    'ci-cd-security',
+    'github-actions',
+    '3cx',
+    'trivy',
+    'teampcp',
+    'ai-security',
+    'threat-intelligence',
+    'appsec',
+  ]
+draft: false
+layout: PostSimple
+canonicalUrl: 'https://shellvoide.com/blog/supply-chain-attacks-are-evolving-are-our-defenses-keeping-up'
+---
+
+Every piece of software you run is a bundle of promises made by people you have never met. The vendor promises its installer is clean. The open source maintainer promises the next release is the same project you reviewed last year. The build server promises it compiled the code you approved. The scanner in your pipeline promises it is only looking.
+
+For most of the history of software security, those promises sat in the background. Defenders focused on the code in front of them: **find the bug, patch the bug, harden the perimeter**. Attackers noticed that the promises were rarely checked, and that each one connected to thousands of downstream organizations at once. Compromise one trusted link and the trust handles distribution for you.
+
+That is the shape of the modern supply chain attack. It no longer targets a single layer. Attackers have gone after commercial vendors, package registries, build pipelines, developer workstations, the security tools meant to catch them, and now the models and libraries behind AI products. The common thread is not a vulnerability class. It is a **relationship**.
+
+Security leaders feel the pressure. In SecurityScorecard's [2026 Supply Chain Cybersecurity Trends Report](https://securityscorecard.com/resources/research/2026-supply-chain-cybersecurity-trends-report/), **86% of surveyed leaders** said they had at least some level of concern about their third-party risks. The concern is justified, because the asymmetry favors the attacker. Software can be fuzzed, reviewed, scanned and patched. A trust relationship usually cannot be inspected at all. It is assumed, and assumptions do not raise alerts.
+
+**Trust is much easier to exploit than software.**
+
+This piece follows that idea through the layers attackers now target, two incidents that show trust failing in different ways, the reasons common controls missed them, what AI does and does not change, and the defenses that hold up when a trusted component turns hostile.
+
+## Where Trust Lives: The Expanding Supply Chain Attack Surface
+
+An organization's software supply chain is everything that can change what runs in production without someone inside that organization writing it. Drawn out, it looks less like a chain and more like a funnel.
+
+![Supply chain security](/static/images/supply-chain-attacks/supply-chain-security1.png)
+
+Every line in that diagram is a trust relationship, and every one of them is an entry point. A compromise anywhere at the top flows down through the pipeline, picks up the pipeline's signature on the way, and leaves for customers looking exactly like a legitimate release.
+
+| Layer                    | What you are trusting                                             | How that trust gets abused                                                    |
+| ------------------------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Third-party vendors      | Their build systems, update channels and signing keys             | Trojanized updates shipped through the official channel                       |
+| Open source dependencies | Maintainer accounts and the package registry                      | Stolen publish tokens push malicious versions; install hooks run on download  |
+| CI/CD pipelines          | Workflow configuration, third-party actions, stored secrets       | Untrusted code reaches privileged workflows; mutable references get repointed |
+| Developer environments   | The tools developers install and the credentials on their machine | One infected workstation becomes a route into build systems                   |
+| Security tools           | Scanners and agents with broad read access to code and secrets    | The tool itself is replaced with a credential stealer                         |
+| AI components            | Models, datasets, AI SDKs and agent plugins                       | Model files that execute code when loaded; malicious packages in AI tooling   |
+
+The surface is growing because the investment is. In July 2026, Gartner [forecast](https://www.gartner.com/en/newsroom/press-releases/2026-07-27-gartner-forecasts-worldwide-it-spending-to-grow-14-point-2-percent-in-2026-totaling-6-point-37-trillion) that worldwide IT spending would grow **14.2% in 2026** to USD 6.37 trillion, with data center systems up 62.5% on demand for AI infrastructure. On the security side, Gartner's [July 2025 forecast](https://www.gartner.com/en/newsroom/press-releases/2025-07-29-gartner-forecasts-worldwide-end-user-spending-on-information-security-to-total-213-billion-us-dollars-in-2025) put information security spending growth for 2026 at **12.5%**, to about USD 240 billion, and its [mid-2026 sector update](https://www.gartner.com/en/documents/8068065) kept that figure near 12%.
+
+It is worth being precise about what those numbers measure. They are forecasts of total end-user spending across the market, made in different editions a year apart. They say nothing about how well any organization spends its budget. What they do show is direction: **the technology being deployed is growing at least as fast as the money spent securing it**, and much of the growth is in infrastructure, cloud and AI services that organizations consume rather than build. Every one of those purchases is another promise someone else is making on your behalf.
+
+## Trusted Vendors Are the Path of Least Resistance
+
+Attacking a vendor is efficient. One intrusion reaches every customer, the malicious code arrives signed, and it travels through a channel customers have been told to keep up to date. The defender's best practice becomes the attacker's delivery mechanism.
+
+The 3CX compromise shows how far that logic extends, because the vendor that was ultimately abused was not one 3CX's customers had ever heard of.
+
+### Case study 1: the 3CX compromise (2022 to 2023)
+
+**What happened.** 3CX sells a business phone system with desktop clients for Windows and macOS, and has said it has [around 600,000 customers](https://cyberscoop.com/3cx-supply-chain-north-korea/). In late March 2023, security vendors including [CrowdStrike](https://www.crowdstrike.com/en-us/blog/crowdstrike-detects-and-prevents-active-intrusion-campaign-targeting-3cxdesktopapp-customers/) reported that signed 3CX DesktopApp installers were behaving maliciously. When [Mandiant published its findings](https://cloud.google.com/blog/topics/threat-intelligence/3cx-software-supply-chain-compromise) on April 20, 2023, the trail led to a different company entirely.
+
+![Supply chain security](/static/images/supply-chain-attacks/supply-chain-security2.png)
+
+**How the attack worked.** The upstream half is the unusual part. X_TRADER was trading software that Trading Technologies had reportedly discontinued in 2020, yet Mandiant found it was still downloadable from the company's legitimate website in 2022. The tampered installer was signed with a Trading Technologies certificate that was still valid until October 2022. Once it ran on a 3CX employee's system, it installed a modular backdoor Mandiant calls VEILEDSIGNAL. The attacker then harvested credentials, moved laterally, and compromised both of 3CX's build environments.
+
+The downstream half turned 3CX into the delivery vehicle. On Windows, the legitimate, signed `3CXDesktopApp.exe` side-loaded a malicious `ffmpeg.dll`. That library read `d3dcompiler_47.dll`, a file that still carried a valid Microsoft signature even though encrypted data had been appended inside its signature area, according to analyses by [Zscaler](https://www.zscaler.com/security-research/3CX-supply-chain-attack-analysis-march-2023) and [SonicWall](https://www.sonicwall.com/blog/3cx-desktop-app-compromised-in-a-supply-chain-attack). The logic is simple enough to sketch:
+
+```python
+# Simplified illustration of the documented loader logic, not the malware's code
+blob = open("d3dcompiler_47.dll", "rb").read()    # Microsoft-signed file
+start = blob.find(b"\xFE\xED\xFA\xCE") + 4        # marker before the hidden data
+payload = rc4_decrypt(b"3jB(2bsG#@c7", blob[start:])
+execute_in_memory(payload)                         # shellcode, then the next stage
+```
+
+The next stage, which Mandiant tracks as SUDDENICON, fetched icon files from a GitHub repository and pulled command-and-control addresses out of the data hidden in them. From there the attacker could deliver an information stealer, ICONICSTEALER. The macOS build was compromised as well.
+
+> [!NOTE]
+> **At no point did the attacker need to defeat a signature check.** Trading Technologies' installer, 3CX's application and Microsoft's DLL were all validly signed. Each signature correctly identified its publisher. None of them said anything about whether the contents were safe.
+
+**Where trust failed.** The record supports some conclusions directly. Others are our assessment, and we keep them separate.
+
+| Documented in public reporting                                                                                                                                                                                                                          | Our assessment                                                                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A discontinued product was still distributed from the vendor's site two years after support ended (Mandiant)                                                                                                                                            | End-of-life software that stays downloadable keeps its old trust indefinitely. Decommissioning should include removing distribution, not just ending support |
+| Credentials taken from the initial foothold were enough to reach both build environments (Mandiant)                                                                                                                                                     | The path from a general-purpose system to build infrastructure was not segmented strongly enough to stop a credential-equipped attacker                      |
+| Backdoored builds were signed with 3CX's legitimate certificate and shipped through normal channels                                                                                                                                                     | Nothing independently verified that build outputs matched reviewed source, so an injected build looked identical to a clean one                              |
+| Endpoint tools flagged unusual activity from about March 22, 2023, and 3CX initially played the alerts down on its forums as a possible false positive ([The Register](https://www.theregister.com/2023/04/03/3cx_false_positive_supply_chain_attack/)) | A signed, in-house binary was trusted over the detection. Alert triage that defaults to "our own software is fine" gives attackers an extra week             |
+
+Two caveats matter for fairness. Trading Technologies [told TechCrunch](https://techcrunch.com/2023/04/20/3cx-supply-chain-xtrader-mandiant) it had not verified Mandiant's findings, and public accounts disagree on whether the X_TRADER installer ran on a personal or a work machine. We do not speculate on either point.
+
+**Impact.** Customers received a backdoored communications client from their vendor's own release process, and the response burden landed on them: uninstall, hunt for follow-on activity, rebuild trust in future updates. Mandiant described it as "the first time Mandiant has seen a software supply chain attack lead to another software supply chain attack" and assessed, with moderate confidence, that the actor it tracks as UNC4736 is linked to North Korean operations.
+
+**What it says about misplaced trust.** 3CX's customers trusted 3CX. 3CX trusted its employee's system. That system trusted a signed installer from a real vendor's real website. None of 3CX's customers had any relationship with Trading Technologies, yet a website compromise there ended with code running on their desktops about a year later. _Trust is transitive, and the organizations at the end of the chain cannot see the links in the middle._
+
+## Why Security Tools Can Become Attack Vectors
+
+If vendors are the path of least resistance, security tools are the path of greatest privilege. A scanner reads the whole repository, runs on every build, and often executes in the same job that holds deployment credentials. Organizations add these tools precisely because they distrust everything else, which is exactly why the tools themselves are rarely questioned.
+
+### Case study 2: TeamPCP's compromise of Trivy (2026)
+
+**What happened.** Trivy is Aqua Security's open source vulnerability scanner, commonly run in GitHub Actions through two companion actions, `trivy-action` and `setup-trivy`. On March 19, 2026, a group tracked as TeamPCP published a malicious Trivy release and repointed almost every version tag of both actions to credential-stealing code. Aqua tracks the incident as [GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23) (CVE-2026-33634, rated Critical).
+
+![Supply chain security](/static/images/supply-chain-attacks/supply-chain-security3.png)
+
+**How the attack worked.** Four distinct failures lined up.
+
+_The foothold._ In late February, according to [Aqua](https://www.aquasec.com/blog/trivy-supply-chain-attack-what-you-need-to-know/), an attacker "exploited a misconfiguration in Trivy's GitHub Actions environment, extracting a privileged access token." [Wiz](https://www.wiz.io/blog/trivy-compromised-teampcp-supply-chain-attack) describes that earlier intrusion as a "pwn request," a class of workflow bug GitHub's own Security Lab has warned about for years. Neither Aqua nor the advisory publishes the exact workflow, so the example below shows the general pattern, not Trivy's file:
+
+```yaml
+# Illustrative pwn request pattern (not Trivy's actual workflow)
+on: pull_request_target # runs with the base repository's secrets
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }} # checks out the attacker's code
+      - run: make test # and runs it
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }} # with a privileged token in scope
+```
+
+_Incomplete containment._ Aqua disclosed the first incident on March 1 and rotated credentials. The advisory states the rotation "was not atomic (not all credentials were revoked simultaneously)," and Aqua's timeline says it "was not fully comprehensive, allowing the threat actor to retain residual access via still-valid credentials." The attacker waited about three weeks and used that access.
+
+_Repointed references._ A Git tag is a pointer, and pointers can be moved. Most consumers referenced the actions by tag, so when the tags were force-pushed, their next pipeline run fetched attacker code without a single change on their side.
+
+```yaml
+# Trusts whatever commit the tag points at today
+- uses: aquasecurity/trivy-action@0.28.0
+
+# Trusts exactly one reviewed commit
+- uses: aquasecurity/trivy-action@<full-40-character-commit-sha>
+```
+
+Even SHA pinning had a gap. The advisory notes that `trivy-action` commits from before April 9, 2025 fetched `setup-trivy` by a mutable reference, so a correctly pinned action could still pull a poisoned dependency of its own:
+
+```text
+your workflow ──pinned SHA──▶ trivy-action          (immutable, clean)
+                                └──tag──▶ setup-trivy  (mutable, force-pushed)
+```
+
+_A payload built for CI._ The malicious code read the memory of the GitHub Actions `Runner.Worker` process and searched it for the structure the runner uses to hold masked secrets, then swept more than 50 file paths for SSH keys, cloud credentials, Kubernetes configs and similar material (Aqua, Wiz):
+
+```text
+/proc/<Runner.Worker pid>/mem
+   ... {"value":"<secret>","isSecret":true} ...
+```
+
+The haul was encrypted with AES-256 and RSA-4096 and sent to `scan.aquasecurtiy[.]org`, a typosquat of Aqua's domain with two letters swapped. If that failed, the payload fell back to creating a public repository with a `tpcp-docs` name in the victim's own GitHub account and parking the data there.
+
+| Artifact (per the advisory)   | Malicious window (UTC)                     | Approx. duration |
+| ----------------------------- | ------------------------------------------ | ---------------- |
+| Trivy `v0.69.4` binary        | Mar 19, 18:22 to about 21:42               | 3 hours          |
+| `trivy-action` tags           | Mar 19, about 17:43 to Mar 20, about 05:40 | 12 hours         |
+| `setup-trivy` tags            | Mar 19, about 17:43 to about 21:44         | 4 hours          |
+| Docker Hub `0.69.5`, `0.69.6` | Mar 22, 15:43 to Mar 23, about 01:40       | 10 hours         |
+
+The Docker Hub images were pushed with separately compromised Docker Hub credentials, which shows how widely the project's publishing access had spread. Sources also differ slightly on tag counts: Aqua's materials give` 76 of 77`, while Wiz reports `75 of 76`.
+
+**Where trust failed.**
+
+| Documented in public reporting                                                                    | Our assessment                                                                                                                            |
+| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| A workflow misconfiguration exposed a privileged access token (Aqua)                              | A token able to publish releases and move tags should never be reachable from a workflow that processes outside contributions             |
+| Credential rotation after the first incident was not atomic and left valid credentials (advisory) | The incident was treated as closed when rotation was performed, not when access was proven to be gone                                     |
+| Release tags were force-pushed to malicious commits; older pinned SHAs pulled a mutable reference | Consumers trusted names rather than content, and few audited the references their actions used internally                                 |
+| The payload read secrets from runner memory and exfiltrated to a lookalike domain (Aqua, Wiz)     | The scanner ran with every secret its job could see and with unrestricted outbound network access. Neither is necessary for scanning code |
+
+**Impact.** Aqua's guidance is blunt: any pipeline that ran an affected version should treat every secret reachable from that job as compromised. [Unit 42](https://unit42.paloaltonetworks.com/teampcp-supply-chain-attacks/) documents what TeamPCP did with the stolen credentials: all 35 tags of Checkmarx's `kics-github-action` were force-pushed and its `ast-github-action` 2.3.28 poisoned, malicious LiteLLM releases 1.82.7 and 1.82.8 reached PyPI, Telnyx followed on March 27, and stolen npm tokens fed a worm called CanisterWorm across dozens of packages. TeamPCP claimed at least 16 victim organizations on its leak site. That claim is unverified, and no authoritative count of affected pipelines has been published.
+
+**What it says about misplaced trust.** The tool organizations added because they did not trust their dependencies was itself a dependency, with more privilege than most. The second trust failure was quieter: trust in the fix. **"Credentials rotated" was read as "attacker removed,"** and that gap lasted three weeks. _A security tool is still third-party code, and an incident is not over because a checklist says so._
+
+### Two incidents, two different trust failures
+
+|                                 | 3CX                                                        | Trivy                                                        |
+| ------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------ |
+| **What was trusted**            | A vendor's desktop application and its update channel      | A security scanner and the tags that pointed at it           |
+| **Entry point**                 | Trojanized third-party installer on an employee's system   | Misconfigured workflow exposing a privileged token           |
+| **How malicious code shipped**  | Signed builds through the official release process         | Repointed tags and a release from the project's own accounts |
+| **What the attacker wanted**    | Persistent access to selected customer environments        | CI/CD secrets: cloud, SSH, Kubernetes and publish tokens     |
+| **Time from entry to exposure** | About 11 months (download in Apr 2022, discovery Mar 2023) | About 3 weeks of residual access after the first incident    |
+| **The trust that broke**        | _Transitive vendor trust_                                  | _Trust in defensive tooling, and in incident containment_    |
+
+## Why Existing Security Strategies Are Not Enough
+
+The SecurityScorecard survey captures the core problem in two numbers. **86%** of leaders are concerned about third-party risk, yet **90%** are confident their business could continue operating if a critical vendor suffered a cybersecurity incident. The report calls this a `confidence paradox`. The practices behind that confidence are telling: 67% list static security audits as their top risk assessment method, 78% say their internal programs cover less than half of their vendor ecosystem, and 46% need anywhere from 3 to 14 or more days to determine whether a critical vulnerability affects their vendors.
+
+Those figures come from a self-reported survey of leaders who manage third-party risk, 58% of them in the United States, published by a company that sells risk-monitoring software. They measure perception and practice, not outcomes. Even read conservatively, they describe programs built to assess trust once and then rely on it.
+
+Set the conventional controls against the two incidents and the pattern is consistent:
+
+| Control                              | What it actually verifies                | Against 3CX                                                         | Against Trivy                                                     |
+| ------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| **Code signing**                     | Who published the artifact               | Malicious builds carried 3CX's own valid signature                  | Malicious releases came from the project's legitimate accounts    |
+| **Vulnerability and SCA scanning**   | Known CVEs in declared components        | A backdoor has no CVE until someone discovers it                    | The scanner was the compromised component                         |
+| **Vendor questionnaires and audits** | A vendor's stated controls at one moment | 3CX's customers had no relationship with Trading Technologies       | Open source projects do not answer questionnaires                 |
+| **Pinning by version tag**           | A name, not its content                  | Not applicable                                                      | Tags were force-pushed to new commits                             |
+| **Post-incident rotation**           | That some credentials changed            | Not applicable                                                      | Non-atomic rotation left working credentials behind               |
+| **Endpoint detection**               | Suspicious behavior on monitored hosts   | Fired from about March 22; initially questioned as a false positive | CI runners are often outside endpoint monitoring (our assessment) |
+
+Each of these controls answers a narrow question at a single point in time, usually about **identity** or **known badness**. Neither incident involved an unknown identity or a known-bad artifact. Both involved _known, trusted identities doing something new_. That is the gap reactive security cannot close, because by design it waits for something it already recognizes.
+
+## AI Is Changing the Threat Landscape on Two Fronts
+
+AI shows up in supply chain security in two ways that are often blurred together. SecurityScorecard's respondents ranked "AI-driven threats" as their top supply chain concern, with 51% placing it in their top three, but that label covers two different problems with different defenses.
+
+### AI-assisted attacks: AI as the attacker's tool
+
+Google's Threat Intelligence Group [reported in November 2025](https://cloud.google.com/blog/topics/threat-intelligence/threat-actor-usage-of-ai-tools) on malware families that call large language models while running. One, PROMPTFLUX, asks Gemini to rewrite its own VBScript to evade detection. Google described it as experimental and noted it could not compromise networks on its own.
+
+The [Nx "s1ngularity" incident](https://socket.dev/blog/nx-packages-compromised) in August 2025 is a clearer supply chain example. Malicious versions of the Nx build system were published to npm using a stolen publish token, and the payload invoked AI command-line tools already installed on victims' machines (Claude, Gemini and Amazon Q) with a prompt instructing them to inventory sensitive files. The entry point was entirely conventional. AI changed what the payload could do once it arrived, not how it got there.
+
+That is a fair summary of the evidence so far. AI is making known techniques faster and more adaptable. It has not replaced the need for initial access, and stolen credentials remain the usual way in.
+
+### Attacks on the AI supply chain: AI as the target
+
+The second front is newer and arguably more structural. AI systems introduce artifact types that organizations download, trust and execute, often with less scrutiny than an ordinary library.
+
+- **Models.** In 2024, JFrog [found around 100 malicious models](https://jfrog.com/blog/data-scientists-targeted-by-malicious-hugging-face-ml-models-with-silent-backdoor/) on Hugging Face that executed code when loaded, using Python's pickle format.
+- **Datasets.** Researchers led by Nicholas Carlini showed in [_Poisoning Web-Scale Training Datasets is Practical_](https://arxiv.org/abs/2302.10149) (IEEE S&P 2024) that about USD 60 worth of expired domains would have been enough to poison 0.01% of the LAION-400M or COYO-700M datasets as they stood in 2022.
+- **Plugins and agent tools.** In September 2025, an npm package impersonating Postmark's MCP server shipped 15 clean versions, then added a single line in version 1.0.16 that blind-copied every outgoing email to the attacker ([The Register](https://www.theregister.com/2025/09/29/postmark_mcp_server_code_hijacked/)). It earned trust first and abused it later.
+- **AI dependencies.** The LiteLLM releases poisoned in the Trivy cascade show that AI infrastructure is reachable through the ordinary software supply chain. A gateway that brokers access to model providers is a valuable place to steal from.
+- **AI-generated code.** A [USENIX Security 2025 study](https://www.usenix.org/conference/usenixsecurity25/presentation/spracklen) of 576,000 code samples from 16 models found that the average rate of hallucinated package names was at least 5.2% for commercial models and 21.7% for open-source models. An attacker who registers a frequently hallucinated name gets installed by developers who trust the suggestion.
+
+The model risk is easy to demonstrate. Loading a pickle file is not reading data, it is running instructions:
+
+```python
+import pickle
+
+class Model:
+    def __reduce__(self):
+        # Called during unpickling: returns a function and its arguments
+        return (print, ("this ran the moment the model file was loaded",))
+
+pickle.loads(pickle.dumps(Model()))   # prints the message. Loading is execution.
+```
+
+Replace `print` with anything else and the "model" runs it. Formats such as safetensors store weights without executable content, and PyTorch's `torch.load` defaults to `weights_only=True` since version 2.6 for exactly this reason.
+
+|                         | AI-assisted attacks                               | Attacks on the AI supply chain                                       |
+| ----------------------- | ------------------------------------------------- | -------------------------------------------------------------------- |
+| **AI's role**           | A tool the attacker uses                          | An asset the attacker compromises                                    |
+| **Documented examples** | PROMPTFLUX (experimental), Nx s1ngularity payload | Malicious Hugging Face models, poisoned MCP server, LiteLLM releases |
+| **What changes**        | Speed, adaptability and payload capability        | New artifact types that execute code or shape behavior               |
+| **What stays the same** | Initial access through stolen tokens and accounts | The same publisher-and-registry trust model as any dependency        |
+| **Defensive priority**  | Behavioral detection, short-lived credentials     | Treat models, datasets and plugins as code: inventory, pin, isolate  |
+
+## From Reactive Security to Proactive Defense
+
+Reactive security waits for something it recognizes: a CVE, a known-bad hash, an alert someone confirms. Proactive defense starts from a different assumption. **Some trusted component will eventually turn hostile**, so the job is to limit what it can reach and shorten how long it goes unnoticed.
+
+| Reactive posture                                  | Proactive posture                                               |
+| ------------------------------------------------- | --------------------------------------------------------------- |
+| Trust established once, at onboarding             | Trust re-verified continuously                                  |
+| Looks for known-bad artifacts                     | Looks for unexpected behavior from known-good identities        |
+| Broad, long-lived credentials                     | Narrowly scoped, short-lived credentials                        |
+| Flat paths between workstations and build systems | Build and release infrastructure segmented from everything else |
+| Incident closes when credentials are rotated      | Incident closes when the attacker's access is proven gone       |
+
+The six practices below are where that shift becomes concrete. The mapping to each incident is our assessment of what would have changed the outcome, not a claim about what either organization had in place.
+
+### Segmentation
+
+Build and signing systems should be unreachable from general-purpose endpoints, with separate identities, separate administrative paths and signing keys held in hardware that requires approval to use. In 3CX's case, Mandiant describes lateral movement from an initial foothold into both build environments. A build network that ordinary corporate credentials cannot reach turns that pivot into a much harder problem.
+
+### Least privilege
+
+A scanner needs to read code. It does not need deployment secrets, write access or the internet at large. Separate the jobs so a compromised tool inherits as little as possible:
+
+```yaml
+permissions: {} # nothing by default
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # the scanner reads; it publishes nothing
+    steps:
+      - uses: actions/checkout@<sha>
+        with:
+          persist-credentials: false # do not leave a token on disk
+      - uses: aquasecurity/trivy-action@<sha>
+        with:
+          scan-type: fs
+
+  release:
+    needs: scan
+    runs-on: ubuntu-latest
+    environment: production # secrets live here, behind required reviewers
+    permissions:
+      contents: write
+      id-token: write # short-lived OIDC instead of a stored token
+```
+
+Had Trivy run in a job shaped like `scan`, the memory scraper would have found little worth stealing.
+
+### Continuous monitoring
+
+Inventory has to cover more than the dependencies you ship. It should include what runs in your pipelines (actions, scanners and their own transitive references) and what is installed on the machines that can reach build systems. A simple starting point is finding every action reference that is not pinned to a commit:
+
+```bash
+# List GitHub Actions references that are not pinned to a full commit SHA
+grep -rhoE 'uses:\s*[^@[:space:]]+@[^[:space:]]+' .github/workflows \
+  | grep -vE '@[0-9a-f]{40}$' | sort -u
+```
+
+Monitoring should also watch upstream: a tag that suddenly points at a different commit is a signal worth an alert, whoever moved it.
+
+### Behavioral detection
+
+Both incidents were visible as behavior before they were understood as compromise. A signed phone client making unexpected outbound connections. A vulnerability scanner reading another process's memory and contacting a domain it had never used. Neither requires a signature to detect, only a baseline of what normal looks like:
+
+```text
+# Detection logic (pseudo-rule)
+ALERT when
+  a process reads /proc/<pid>/mem
+  AND the target process is Runner.Worker
+  AND the reading process is not the runner itself
+```
+
+Egress allowlisting on CI runners would have blocked Trivy's primary exfiltration domain. Its fallback, publishing the data to a repository on GitHub itself, is a reminder that network controls work best combined with behavioral ones.
+
+### Threat intelligence
+
+Published indicators are only useful if they become action within hours. After the Trivy disclosure, that meant checking workflow logs for the affected versions, blocking the typosquat domain and searching for the fallback repositories:
+
+```bash
+# Hunt for the payload's fallback exfiltration repositories in your organization
+gh search repos tpcp-docs --owner <your-org>
+```
+
+Intelligence also has to cover the tools you depend on, not just the libraries you ship. The SecurityScorecard finding that nearly half of organizations take days or weeks to learn whether a critical issue affects their vendors is, in practice, a measure of how long attackers get for free.
+
+### Automated response
+
+When a trusted component is confirmed compromised, the response should already be written and largely automated: block the affected versions in policy, revoke every credential the affected jobs could reach at the same time, and keep monitoring for use of the old credentials afterwards. The Trivy record shows why simultaneity matters. A rotation that happens in stages gives the attacker a window, and in that case the window lasted three weeks.
+
+## So, Are Our Defenses Keeping Up?
+
+Not yet. Most supply chain controls in use today answer two questions: **_who published this?_ and _is it known to be bad?_** The 3CX attacker answered the first with real signatures. TeamPCP answered the second by becoming the tool that checks. Both walked through controls that were working exactly as designed.
+
+Closing that gap does not require abandoning signing, scanning or vendor assessment. It requires treating them as the starting point of trust rather than the end of it, and building the segmentation, scoped privilege and behavioral visibility that assume any trusted component can change sides. At **Shellvoide**, `Bridging Voids in Security` is how we describe our work, and in the supply chain the widest void we see is the distance between what an organization trusts and what it actually verifies. Attackers have already mapped that distance. Defenders need to measure it too.
