@@ -18,6 +18,18 @@ type Advisory = {
 // Packages with an assigned CVE, from the Shellvoide disclosure log.
 const advisories: Advisory[] = [
   {
+    name: 'AsyncSSH',
+    ecosystem: 'PyPI',
+    writeup: '/asyncssh-security-flaw-file-downloads-attack-vector',
+    cves: [
+      {
+        id: 'CVE pending',
+        desc: 'Recursive SFTP downloads recreate server-supplied symlinks without checking their targets, letting a malicious SFTP server create or overwrite arbitrary files outside the download directory.',
+        advisory: 'https://github.com/ronf/asyncssh/security/advisories/GHSA-qh52-pm2g-92v4',
+      },
+    ],
+  },
+  {
     name: 'Composer',
     ecosystem: 'PHP',
     writeup: '/composer-lockfile-rce-token-leak-zip-slip',
