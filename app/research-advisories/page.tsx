@@ -18,6 +18,33 @@ type Advisory = {
 // Packages with an assigned CVE, from the Shellvoide disclosure log.
 const advisories: Advisory[] = [
   {
+    name: 'node-tar',
+    ecosystem: 'npm',
+    writeup: '/node-tar-archive-extraction-attack-surface',
+    cves: [
+      {
+        id: 'CVE-2026-140251',
+        desc: "Async extraction deadlocks permanently and silently when an entry's linkpath is an ancestor or descendant of its own path.",
+        advisory: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-98v3-7xjr-fg83',
+      },
+      {
+        id: 'CVE-2026-140235',
+        desc: 'PAX extended headers parsed by newline-splitting instead of record length, dropping real records and applying forged path, size and linkpath fields.',
+        advisory: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-rgjp-p5j7-w36x',
+      },
+      {
+        id: 'CVE-2026-140241',
+        desc: 'A 4-byte zstd magic header crashes the process with an uncaught exception on Node runtimes without native zstd.',
+        advisory: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-72fp-85cc-g945',
+      },
+      {
+        id: 'CVE-2026-140252',
+        desc: 'UnpackSync never completes sync-stream extraction after any failing entry, due to a PEND/UNPEND counter imbalance.',
+        advisory: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-25mm-r35j-6hgm',
+      },
+    ],
+  },
+  {
     name: 'AsyncSSH',
     ecosystem: 'PyPI',
     writeup: '/asyncssh-security-flaw-file-downloads-attack-vector',

@@ -1,0 +1,538 @@
+---
+title: 'Archive Extraction Becomes an Attack Surface: Four Vulnerabilities in node-tar'
+summary: 'node-tar is the tar library the Node.js world uses to pack and unpack .tgz files, with about 131 million downloads a week. KLUE, our autonomous security agent, found four ways a crafted archive can break it: a 1.5 KB file that hangs extraction forever, a filename that injects forged metadata into the archive, four bytes that crash the whole process, and one bad entry that stops a sync stream from ever finishing. All four are fixed in tar 8.0.0 and tracked as GHSA-98v3-7xjr-fg83, GHSA-rgjp-p5j7-w36x, GHSA-72fp-85cc-g945 and GHSA-25mm-r35j-6hgm.'
+date: '2026-12-11'
+lastmod: '2026-12-11'
+authors: ['appsec-research']
+category: 'research-advisories'
+tags:
+  [
+    'klue',
+    'node-tar',
+    'tar',
+    'npm',
+    'nodejs',
+    'javascript',
+    'archive-extraction',
+    'denial-of-service',
+    'deadlock',
+    'parser-differential',
+    'supply-chain',
+    'cwe-667',
+    'cwe-436',
+    'cwe-248',
+    'vulnerability-research',
+    'case-study',
+    'disclosure',
+    'appsec',
+  ]
+draft: false
+layout: PostSimple
+canonicalUrl: 'https://shellvoide.com/blog/node-tar-archive-extraction-attack-surface'
+system: 'node-tar (npm)'
+advisories:
+  - id: 'GHSA-98v3-7xjr-fg83'
+    cve: 'CVE-2026-140251'
+    url: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-98v3-7xjr-fg83'
+    label: 'Async extraction deadlock'
+    severity: 'Medium'
+    affected: '>= 7.5.22, < 8.0.0'
+    fixed: '8.0.0'
+  - id: 'GHSA-rgjp-p5j7-w36x'
+    cve: 'CVE-2026-140235'
+    url: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-rgjp-p5j7-w36x'
+    label: 'PAX newline record forgery'
+    severity: 'Medium'
+    affected: '>= 7.5.0, < 8.0.0'
+    fixed: '8.0.0'
+  - id: 'GHSA-72fp-85cc-g945'
+    cve: 'CVE-2026-140241'
+    url: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-72fp-85cc-g945'
+    label: 'zstd magic process crash'
+    severity: 'Medium'
+    affected: '>= 7.5.22, < 8.0.0'
+    fixed: '8.0.0'
+  - id: 'GHSA-25mm-r35j-6hgm'
+    cve: 'CVE-2026-140252'
+    url: 'https://github.com/isaacs/node-tar/security/advisories/GHSA-25mm-r35j-6hgm'
+    label: 'UnpackSync never completes'
+    severity: 'Medium'
+    affected: '>= 7.5.22, < 8.0.0'
+    fixed: '8.0.0'
+---
+
+Every time you run `npm install`, a stack of compressed archives arrives over the network and gets unpacked onto your disk. Every npm package is a `.tgz` file, and so are a lot of CI caches, build artifacts, release bundles and plugin uploads. In the JavaScript world, the code that turns those archives back into files is usually **node-tar**, the `tar` package on npm. It's downloaded about **131 million times a week**, and npm's own package fetcher depends on it.
+
+We tend to think of extraction as plumbing: bytes in, files out. But a tar archive isn't a folder. It's a stream of instructions written by whoever built it: _create this file, this big, at this path, and link this name to that one_. Every one of those instructions is input from someone you may not trust.
+
+KLUE, our autonomous security agent, found four new ways a crafted archive could break node-tar. **None of them write a file where it shouldn't go.** Instead, they decide whether the extractor **finishes**, whether it **reads the archive the way other tar tools do**, and whether it **stays alive**. Below, we explain how extraction works, walk through each bug, and cover how to protect yourself.
+
+## At a glance
+
+| #   | Advisory                                                                                          | What a crafted archive does                                                     | Trigger size                 | Impact type  | Severity |
+| --- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------- | ------------ | -------- |
+| 1   | [GHSA-98v3-7xjr-fg83](https://github.com/isaacs/node-tar/security/advisories/GHSA-98v3-7xjr-fg83) | **Hangs async extraction forever**, with no error and no warning                | One link entry, about 1.5 KB | Availability | Medium   |
+| 2   | [GHSA-rgjp-p5j7-w36x](https://github.com/isaacs/node-tar/security/advisories/GHSA-rgjp-p5j7-w36x) | **Gives a file a forged name, size or link target** that no other tar tool sees | One filename with a newline  | Integrity    | Medium   |
+| 3   | [GHSA-72fp-85cc-g945](https://github.com/isaacs/node-tar/security/advisories/GHSA-72fp-85cc-g945) | **Kills the Node process** with an uncaught exception                           | **4 bytes**                  | Availability | Medium   |
+| 4   | [GHSA-25mm-r35j-6hgm](https://github.com/isaacs/node-tar/security/advisories/GHSA-25mm-r35j-6hgm) | **Stops a sync extraction stream from ever finishing**                          | One failing entry, 512 bytes | Availability | Medium   |
+
+All four affect tar **7.x up to and including 7.5.22** and are fixed in **tar 8.0.0**. There is no patched 7.x release.
+
+## How KLUE found them
+
+We scanned node-tar's `main` branch (commit `2a22bfc`, release 7.5.22) with **KLUE**, telling it to treat **every byte of an archive as attacker input**. That covers not just paths but also the bytes node-tar uses to manage itself: header types, extension records, compression magic and entry order. The scan reported **five confirmed logic flaws**, each with a runnable proof of concept and a control case. This post covers four of them.
+
+After the scan, **our security researchers validated every finding by hand**. They re-ran the proofs of concept, reproduced the bugs independently and confirmed the root causes before we disclosed anything. Some of their output appears below.
+
+## What happens when you extract a tar file
+
+### A tar archive is a list of instructions
+
+A tar file is a sequence of **512-byte blocks**. Each entry has a **header block** that gives its name, size, type and, for links, a target (`linkpath`). The entry's contents follow, padded to a multiple of 512 bytes, and two all-zero blocks mark the end of the archive. The **type flag** in the header decides what the extractor does:
+
+| Type                      | Flag    | What the extractor does                                                  |
+| ------------------------- | ------- | ------------------------------------------------------------------------ |
+| File / Directory          | `0`/`5` | Create a file and write the body into it, or create a directory          |
+| Hard link / Symbolic link | `1`/`2` | Point this path at `linkpath`                                            |
+| PAX header (local/global) | `x`/`g` | Not a file: **key=value records that override fields of the next entry** |
+| GNU long name / long link | `L`/`K` | Not a file: a path or link target too long for the 100-byte header       |
+
+The last two rows are **meta entries**. They never become files. They exist because 100 bytes isn't enough for a modern path.
+
+### PAX records: length first, then data
+
+A PAX header holds records in this exact shape: `<length> <key>=<value>\n`. The length counts **every byte of the record**, from the first digit through the final newline:
+
+```text
+30 path=some/long/name.txt\n      ← "30" counts every byte from "3" to "\n"
+```
+
+The length tells a reader exactly where a record ends, **even when the value itself contains a newline**. Newlines are legal in Linux and macOS filenames.
+
+### The extraction pipeline
+
+`tar.x({ file, cwd })` runs every archive through six stages, and each stage acts on bytes the archive's author chose:
+
+| Stage                    | What node-tar does                                                                       | Attacker controls     | Finding |
+| ------------------------ | ---------------------------------------------------------------------------------------- | --------------------- | ------- |
+| **1. Sniff compression** | Reads the first bytes (`1f 8b` = gzip, `28 b5 2f fd` = zstd), then builds a decompressor | The magic bytes       | **#3**  |
+| **2. Parse headers**     | Decides each entry's type, size and path                                                 | Every header field    |         |
+| **3. Apply extensions**  | Copies PAX and GNU long-name values onto the next entry                                  | Every PAX record      | **#2**  |
+| **4. Reserve paths**     | Locks the paths an entry touches, so parallel writes don't collide                       | `path` and `linkpath` | **#1**  |
+| **5. Write to disk**     | Creates the file or link, with checks on where it lands                                  | Contents, attributes  |         |
+| **6. Signal completion** | Counts outstanding work, and when it hits zero, resolves the promise and emits `end`     | Which entries fail    | **#4**  |
+
+Most past tar bugs lived in stage 5. These four live in **the bookkeeping around it**.
+
+## Vulnerability analysis: four ways archive processing can fail
+
+### 1. A link that points at its own parent hangs extraction forever
+
+**GHSA-98v3-7xjr-fg83 · CVE-2026-140251 · Medium · CWE-667, CWE-833**
+
+#### What went wrong
+
+A hard link at `a/b` whose target is `a` can't succeed on a real disk. node-tar should warn and move on, and that's what it does for a link to a sibling like `c`. But when the target is an **ancestor or descendant** of the entry's own path, async extraction **waits forever**. The promise from `tar.x()` never settles, the stream never emits `end`, **no warning is raised**, and every later entry is silently skipped.
+
+#### Technical root cause
+
+Async extraction writes entries in parallel, so `PathReservations` (`src/path-reservations.ts`) acts as a booking desk with a queue per path. It takes two kinds of booking:
+
+- **Exclusive** bookings for the paths an entry creates or links to, stored as a plain **function** in that path's queue.
+- **Shared** bookings for each parent directory, stored as a **`Set`** of handlers, because many entries can pass through one directory at once.
+
+An entry runs only when it's at the front of every queue it booked:
+
+```ts {5-6} showLineNumbers
+// src/path-reservations.ts (tar 7.5.22)
+check(fn) {
+  const { paths, dirs } = this.#getQueues(fn)
+  return (
+    paths.every(q => q && q[0] === fn) &&                       // front of each path queue
+    dirs.every(q => q && q[0] instanceof Set && q[0].has(fn))   // front of each dir queue must be a Set
+  )
+}
+```
+
+A link at `a/b` targeting `a` reserves both `a/b` and `a` as paths. It also reserves the parent of `a/b`, which is also `a`. So **one entry books key `a` twice, once exclusively and once as shared**:
+
+| Step                                      | Queue for `a`            |
+| ----------------------------------------- | ------------------------ |
+| Reserve path `a` (the link target)        | `[fn]`                   |
+| Reserve parent dir of `a/b`, which is `a` | `[fn, Set{fn}]`          |
+| `check(fn)`: path test on `a`             | `q[0] === fn` ✅         |
+| `check(fn)`: **dir test on `a`**          | `q[0] instanceof Set` ❌ |
+
+**The entry is waiting on itself.** `check()` can never return `true`, so the handler never runs and the pending counter never drains. Nothing throws, because from the code's point of view nothing is wrong. It's just waiting.
+
+#### Trigger conditions
+
+All it takes is one entry whose two paths are parent and child. KLUE confirmed **three ways** to deliver one:
+
+- **A link header**: a `Link` or `SymbolicLink` at `a/b` with `linkpath: 'a'`, or the reverse.
+- **A PAX record on a plain file**: `14 linkpath=a\n` before a `File` at `a/b`. The "files can't have a linkpath" check runs _before_ PAX values are applied, so it never sees this one.
+- **A GNU long link (`K`)** whose body is `a`, followed by a link at `a/b`.
+
+Deeper nesting (`d/e/f/g` → `d`) and normalised forms (`a/`, `./a`) hang too. **Not affected:** sync extraction, which skips reservations, and **Windows**, where all reservations share one global key.
+
+#### Proof of concept
+
+From the advisory, against the published package:
+
+```js {7} showLineNumbers
+// npm i tar@7.5.22 ; node poc.cjs   (Linux or macOS)
+const { Header, x } = require('tar'),
+  fs = require('fs')
+const dir = '/tmp/resv-hang'
+fs.mkdirSync(dir, { recursive: true })
+const b = Buffer.alloc(512)
+new Header({ path: 'a/b', type: 'Link', linkpath: 'a', size: 0, mode: 0o644 }).encode(b, 0)
+fs.writeFileSync(dir + '/poison.tar', Buffer.concat([b, Buffer.alloc(1024)]))
+
+let settled = 'NEVER'
+x({ cwd: dir, file: dir + '/poison.tar' }).then(
+  () => (settled = 'RESOLVED'),
+  () => (settled = 'REJECTED')
+)
+const keepalive = setInterval(() => {}, 100) // keep the event loop busy, like a real server
+setTimeout(() => {
+  clearInterval(keepalive)
+  console.log('result:', settled)
+  process.exit(0)
+}, 4000)
+```
+
+```text
+result: NEVER      ← Linux, Node v24.19.0: no warning, no resolution, no rejection
+```
+
+With `linkpath: 'c'`, it prints `RESOLVED` with one `TAR_ENTRY_ERROR` warning. If a normal file `a/normal.txt` follows the poisoned link, **it's never extracted either**, because it's queued behind the stuck entry.
+
+#### Security impact
+
+> **A 1.5 KB archive can wedge any async node-tar extraction on Linux or macOS, permanently and silently.**
+
+The impact is availability only: nothing is written outside the target directory. But **silence is what makes it dangerous**. A crash gets noticed. A hang just looks like a slow job, until it ties up a CI runner or blocks every job behind it.
+
+### 2. A newline in a filename forges the archive's metadata
+
+**GHSA-rgjp-p5j7-w36x · CVE-2026-140235 · Medium · CWE-20, CWE-436**
+
+#### What went wrong
+
+PAX records are meant to be read **by length**. node-tar 7.x instead **split the PAX body on newlines** and treated each line as a record. When a value contains a newline, two things go wrong:
+
+1. **The real record is thrown away**, so the file falls back to its truncated 100-byte header name.
+2. **A fake record gets in.** If the text after the newline looks like a valid `<length> key=value` record, node-tar **applies it**.
+
+#### Technical root cause
+
+A comment left by the maintainer already flagged the risk:
+
+```ts {2,7} showLineNumbers
+// src/pax.ts (tar 7.5.22)
+const parseKV = (str) => str.replace(/\n$/, '').split('\n').reduce(parseKVLine, Object.create(null)) // splits INSIDE values
+const parseKVLine = (set, line) => {
+  const n = parseInt(line, 10)
+  // XXX Values with \n in them will fail this.
+  // Refactor to not be a naive line-by-line parse.
+  if (n !== Buffer.byteLength(line) + 1) return set // fragment of a real record: dropped
+  // ...a fragment that happens to be a valid "<len> key=value" is ACCEPTED
+}
+```
+
+Say an attacker names a file `BBB…B` (95 `B`s), followed by a newline, followed by `24 path=forged-name.txt`. The name is over 100 bytes, so GNU tar stores it in a PAX record **with a correct length of 131**:
+
+```text
+131 path=./BBBBBBB…BBBBBBB\n24 path=forged-name.txt\n
+```
+
+GNU tar, bsdtar and Python read 131 bytes and get the true name. node-tar 7.x splits the record on `\n` first:
+
+| Line after the split      | Prefix says | Actual bytes | node-tar 7.x                  |
+| ------------------------- | ----------- | ------------ | ----------------------------- |
+| `131 path=./BBB…BBB`      | 131         | 107          | ❌ **Mismatch, dropped**      |
+| `24 path=forged-name.txt` | 24          | 24           | ✅ **Valid, applied as path** |
+
+The same trick forges **`size`**, **`linkpath`**, `mode`, `uid`/`gid` and `mtime`. Numeric values were also parsed loosely with JavaScript's `+v`, so node-tar accepted `size=0x10` and `size=Infinity`, which GNU tar and Python reject.
+
+#### Trigger conditions
+
+The attacker needs either a **hand-crafted archive** or, more interesting, **control of one filename** in a directory that someone later packs with a compliant tool (GNU tar, bsdtar, Python) and reads with node-tar. In the second case, the attacker never touches the archive. **An honest packer does the work for them.**
+
+#### Proof of concept
+
+We reproduced this end to end. Python creates four newline-named files, and GNU tar 1.35 packs them:
+
+```bash
+python3 - <<'EOF'
+import os; d='/tmp/paxnl/src'; os.makedirs(d, exist_ok=True)
+open(os.path.join(d, 'A'*95 + '\nTAIL1.txt'), 'w').write('PAX-DEPENDENT\n')                # honest newline name
+open(os.path.join(d, 'B'*95 + '\n' + '24 path=forged-name.txt'), 'w').write('INJECTED\n')  # forged path
+open(os.path.join(d, 'C'*95 + '\n' + '10 size=0'), 'w').write('EIGHTBYTS')                 # forged size
+open(os.path.join(d, 'D'*95 + '\n' + '14 linkpath=a'), 'w').write('X')                     # forged linkpath
+EOF
+tar --format=posix -cf /tmp/paxnl/gnu.tar -C /tmp/paxnl/src .
+```
+
+Then we listed the same archive with Python's `tarfile` (which agrees with GNU tar), node-tar 7.5.22 and node-tar 8.1.7. Names are shortened:
+
+```text {8-11}
+== Python 3.14 tarfile (same view as GNU tar 1.35)
+121 './BB...BB\n24 path=forged-name.txt'   size=9   linkpath=''
+107 './CC...CC\n10 size=0'                 size=9   linkpath=''
+111 './DD...DD\n14 linkpath=a'             size=1   linkpath=''
+107 './AA...AA\nTAIL1.txt'                 size=14  linkpath=''
+
+== node-tar 7.5.22
+ 15 "forged-name.txt"                      size=9   linkpath=""     ← forged path
+100 "./CCCC...CCCCCCCCC\n10"               size=0   linkpath=""     ← forged size (true size 9)
+100 "./DDDD...DDDDDDDDD\n14"               size=1   linkpath="a"    ← forged linkpath on a plain file
+100 "./AAAA...AAAAAAAAA\nTA"               size=14  linkpath=""     ← real name dropped, truncated
+
+== node-tar 8.1.7
+121 "./BBBB...BB\n24 path=forged-name.txt" size=9   linkpath=""     ← matches Python and GNU tar
+```
+
+It's the same archive, but **node-tar 7.x reads a different set of files from it**.
+
+#### Security impact
+
+This is an **integrity** bug caused by a **parser differential**: two programs read the same archive and disagree about what's in it.
+
+- **It defeats inspection.** If a scanner, SBOM tool or policy check reads the archive with GNU tar or Python and node-tar then extracts it, **different names and attributes land on disk** from the ones that were approved.
+- **It chains into other bugs.** A forged `linkpath` on a plain file is the PAX route into **the deadlock in #1**.
+- **Options change the blast radius.** By default, writes stay inside the extraction directory. With **`preservePaths: true`**, a forged path can be absolute or contain `..`.
+
+### 3. Four bytes that kill the Node process
+
+**GHSA-72fp-85cc-g945 · CVE-2026-140241 · Medium · CWE-248, CWE-755**
+
+#### What went wrong
+
+node-tar **detects compression automatically**. If an input starts with the zstd magic `28 b5 2f fd`, it builds a zstd decompressor. On Node versions without zstd, building one **throws an exception nothing catches**, and the process exits. **Four bytes is the whole exploit.**
+
+#### Technical root cause
+
+```ts {7} showLineNumbers
+// src/parse.ts (tar 7.5.22)
+if (this[UNZIP] === undefined || (this[UNZIP] === false && (this.brotli || isZstd))) {
+  this[UNZIP] =
+    this[UNZIP] === undefined
+      ? new Unzip({})
+      : isZstd
+        ? new ZstdDecompress({}) // throws TypeError on Node without native zstd
+        : new BrotliDecompress({})
+}
+```
+
+Node added zstd to `zlib` in **v23.8.0** and backported it to **v22.15.0**. On older runtimes, minizlib's constructor throws `TypeError: Compression method not supported: ZstdDecompress`.
+
+The throw only becomes a crash because of **where** it happens. node-tar's normal error paths, the stream's `error` event and `Parser.abort()`, reject the promise you're awaiting. This throw bypasses both, because it fires **inside the callback that delivers file data from disk**:
+
+```text
+fs read completes → ReadStream 'data' → Unpack.write() → new ZstdDecompress() → 💥 TypeError
+                                                          (no try/catch, no promise around this callback)
+```
+
+By then, your `try/catch` around `await tar.x()` is many event-loop turns away. The exception is **uncaught**, and Node exits.
+
+#### Trigger conditions
+
+| Condition                                                  | Notes                                                                            |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| **Node without native zstd**                               | **18.x, 20.x, 21.x, 22.0–22.14, 23.0–23.7**, all allowed by tar 7's `node >= 18` |
+| **Async file API**: `tar.x({ file })` or `tar.t({ file })` | The common form. Sync mode throws to the caller, who can catch it                |
+| **Input starting with `28 b5 2f fd`**                      | Nothing else needs to be valid                                                   |
+
+To check a runtime: `node -e "console.log(typeof require('zlib').ZstdDecompress)"`. If it prints `undefined`, the runtime is vulnerable.
+
+#### Proof of concept
+
+```js {4,7} showLineNumbers
+// npm i tar@7.5.22 ; node poc.cjs   (on Node 20)
+const { x } = require('tar'),
+  fs = require('fs')
+fs.writeFileSync('/tmp/z4.tar', Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x01, 0x02, 0x03, 0x04]))
+let uncaught = null,
+  settled = 'NEVER'
+process.on('uncaughtException', (e) => (uncaught = e.constructor.name + ': ' + e.message)) // only so we can print
+x({ cwd: '/tmp', file: '/tmp/z4.tar' }).then(
+  () => (settled = 'RESOLVED'),
+  () => (settled = 'REJECTED')
+)
+setTimeout(() => {
+  console.log('uncaught:', uncaught, '\nsettled: ', settled)
+  process.exit(0)
+}, 3000)
+```
+
+Output on Node v20.20.2, from KLUE's verification and the advisory:
+
+```text
+uncaught: TypeError: Compression method not supported: ZstdDecompress
+settled:  NEVER
+```
+
+**`settled: NEVER`** means your `.catch()` never runs. A plain `tar.t()` listing crashes the same way. For contrast, our researchers ran the same four bytes through tar 7.5.22 on Node v26.13.1, which has zstd, and got a clean, catchable rejection: `zlib: Dictionary mismatch`.
+
+#### Security impact
+
+> **Four attacker-controlled bytes take down any process on an affected Node runtime that lists or extracts them with the async file API.**
+
+The impact is availability only, but it's a **full process exit**, so every other request or job in that process goes down with it. Node 18 and 20 are past end-of-life but still common in CI images and long-lived servers.
+
+### 4. One failing entry, and a sync extraction stream never finishes
+
+**GHSA-25mm-r35j-6hgm · CVE-2026-140252 · Medium · CWE-667, CWE-696, CWE-911**
+
+#### What went wrong
+
+`tar.x({ sync: true })` without a `file` returns an `UnpackSync` stream: you pipe bytes in and wait for `end`. If **any single entry fails**, for example a hard link to a missing file, node-tar emits a `TAR_ENTRY_ERROR` warning and **the stream never finishes**. No `end`, no `finish`, no error.
+
+#### Technical root cause
+
+Both extractors count outstanding work, like a doorman counting people in and out of a room. `[PEND]()` adds one, `[UNPEND]()` subtracts one, and the stream closes only when the count is **exactly zero**:
+
+```ts
+[MAYBECLOSE]() { if (this[ENDED] && this[PENDING] === 0) { /* emit prefinish, finish, end */ } }
+```
+
+`UnpackSync` **never calls `[PEND]()`**, because sync work has nothing to wait for. But it **inherits the async error handler, which always calls `[UNPEND]()`**:
+
+```ts {4} showLineNumbers
+// src/unpack.ts (tar 7.5.22): async error handler, inherited by UnpackSync
+[ONERROR](er, entry) {
+  if (er.name === 'CwdError') this.emit('error', er)
+  else { this.warn('TAR_ENTRY_ERROR', er, { entry }); this[UNPEND](); entry.resume() }
+}
+```
+
+So the doorman counts someone **out** who was never counted **in**:
+
+| Event        | Async `Unpack`             | `UnpackSync`                               |
+| ------------ | -------------------------- | ------------------------------------------ |
+| Entry starts | `PEND` → **1**             | _(no PEND)_ → **0**                        |
+| Entry fails  | `UNPEND` → **0**           | `UNPEND` → **−1**                          |
+| Archive ends | `0 === 0` → emits `end` ✅ | `−1 === 0` is false → **nothing, ever** ❌ |
+
+#### Trigger conditions
+
+You're affected if you use the **sync-stream form** (`x({ sync: true })` without `file`, or `new UnpackSync()`), **wait for `end` or `finish`**, and **any entry fails**. The async API and the file-based `x({ sync: true, file })` aren't affected. The archive doesn't need to be malicious: **a damaged one triggers it just as well**.
+
+#### Proof of concept
+
+Our researchers ran this against `tar@7.5.22`:
+
+```js {4-5} showLineNumbers
+const { Header, x } = require('tar')
+const fs = require('fs')
+const b = Buffer.alloc(512)
+new Header({ path: 'ln', type: 'Link', linkpath: 'nonexistent', size: 0, mode: 0o644 }).encode(b, 0)
+const u = x({ sync: true, cwd: fs.mkdtempSync('/tmp/sync-hang-') }) // the UnpackSync stream
+let ended = false
+u.on('finish', () => (ended = true))
+u.on('warn', (code) => console.log('warning:', code))
+u.end(Buffer.concat([b, Buffer.alloc(1024)]))
+setTimeout(() => console.log(ended ? 'ended normally' : '*** HANG: end/finish never emitted'), 1500)
+```
+
+```text
+warning: TAR_ENTRY_ERROR
+*** HANG: end/finish never emitted
+```
+
+The control, the same script with an ordinary file instead of the broken link, ends normally.
+
+#### Security impact
+
+The impact is availability only, and nothing incorrect is written to disk. The exposed surface is narrow, but where it's used, **one 512-byte entry is enough** and the hang is silent. It's also **easy to hit by accident**: in a 400-case fuzz run, KLUE saw **60 archives hang** this way.
+
+## Why correct error handling matters
+
+None of these bugs writes outside the target directory. What fails is everything **around** the write: a lock that waits on itself, a parser that ignores framing, an exception no handler can see, and a counter that drops below zero. These control-flow bugs are **security** bugs for three reasons:
+
+1. **A hang is worse than a crash.** A crash leaves a stack trace and an alert. A promise that never settles leaves nothing, and that silence is exactly what an attacker wants.
+2. **Errors have to reach the caller.** An extractor promises to _either finish or tell you why it didn't_. #1, #3 and #4 each break that promise in a different way.
+3. **Failing closed isn't enough. You also have to fail loud.** In #4 nothing bad lands on disk, but a system that never reports back still takes down whatever was waiting on it.
+
+## What connects all four
+
+**node-tar let archive bytes drive its internal machinery without checking that the machinery could handle every value those bytes might take.**
+
+| The archive controls... | ...which node-tar used to decide...             | Finding |
+| ----------------------- | ----------------------------------------------- | ------- |
+| `path` and `linkpath`   | Which locks to take                             | #1      |
+| PAX record contents     | Where one record ends and the next begins       | #2      |
+| The first four bytes    | Which decompressor to build                     | #3      |
+| Which entries fail      | How many times the completion counter goes down | #4      |
+
+The bugs also **chain**: through #2, an attacker who can only name a file can attach a `linkpath` to it and reach the hang in #1. Reviews of extractors usually focus on **where files land**. These bugs sit in the parts nobody treats as attack surface.
+
+## Real-world implications
+
+| You...                                                                                                 | Most relevant finding(s) |
+| ------------------------------------------------------------------------------------------------------ | ------------------------ |
+| Run **CI or install pipelines** that unpack third-party `.tgz` packages or artifacts                   | #1, #3                   |
+| Run a **service that accepts uploaded archives** (plugins, themes, deploy bundles)                     | #1, #2, #3               |
+| **Scan or approve archives with one tool** (GNU tar, Python, libarchive) and **extract with node-tar** | **#2**                   |
+| Still run **Node 18, 20 or 22 before 22.15**                                                           | **#3**                   |
+| Pipe archives into **`x({ sync: true })` streams** or `UnpackSync`                                     | **#4**                   |
+
+node-tar is often a **transitive** dependency, so run `npm ls tar` to find every copy in your tree, not just your direct one.
+
+## Mitigations
+
+### 1. Upgrade to tar 8.x
+
+**tar 8.0.0 fixes all four**, and 8.1.7 is the latest release as of this writing. The 8.0 rewrite removes the bugs at the source:
+
+| Finding | How 8.x handles it                                                                    |
+| ------- | ------------------------------------------------------------------------------------- |
+| #1      | Rewritten async extractor, listed as patched in the advisory                          |
+| #2      | PAX records are parsed **by length**, and numeric fields must be plain decimal digits |
+| #3      | The zstd codec is **registered only if the runtime's `node:zlib` provides it**        |
+| #4      | Stream-based `UnpackSync` is gone. `extractSync()` returns when it's done             |
+
+> [!WARNING]
+> **8.0 is a breaking release.** It requires Node 22+, commands return promises instead of streams, `sync: true` is replaced by `extractSync()`, and `onReadEntry` is renamed to `onEntry`. See "Migration from version 7" in the README. Don't force 8.x on a transitive parent with `overrides` unless that parent supports the new API.
+
+### 2. If you're stuck on 7.x
+
+- **Extract untrusted archives in a child process with a timeout.** This covers both **hangs** (#1, #4) and **crashes** (#3). Treat any non-zero exit as a failure, and throw away the half-extracted directory.
+
+  ```js
+  // parent.mjs  (extract-worker.mjs just runs: await x({ file: argv[2], cwd: argv[3] }))
+  import { fork } from 'node:child_process'
+  export const safeExtract = (file, cwd, ms = 60_000) =>
+    new Promise((resolve, reject) => {
+      const child = fork(new URL('./extract-worker.mjs', import.meta.url), [file, cwd])
+      const timer = setTimeout(() => child.kill('SIGKILL'), ms) // a hang becomes a failure
+      child.on('exit', (code) => {
+        clearTimeout(timer)
+        code === 0 ? resolve() : reject(new Error(`extraction failed (exit ${code})`))
+      })
+    })
+  ```
+
+- **Run Node ≥ 22.15, ≥ 23.8 or 24+.** That alone neutralizes #3.
+- **Avoid the sync-stream form.** Use the async API or `x({ sync: true, file })`.
+- **Scan what lands on disk, not what another parser reports.** This closes the gap #2 exploits.
+- **Keep `preservePaths` off** for untrusted input.
+
+## Disclosure
+
+We reported all four findings privately to the node-tar maintainer, Isaac Z. Schlueter, through GitHub's private vulnerability reporting.
+
+- **25 September 2026.** KLUE's scan report on node-tar `main` (`2a22bfc`, release 7.5.22) is issued. Our researchers then validate every finding by hand before disclosure.
+- **28 November 2026.** **tar 8.0.0** ships. GHSA-98v3-7xjr-fg83, GHSA-rgjp-p5j7-w36x, GHSA-72fp-85cc-g945 and GHSA-25mm-r35j-6hgm are published as CVE-2026-140251, CVE-2026-140235, CVE-2026-140241 and CVE-2026-140252.
+
+Thanks to the maintainer for shipping a rewrite that removes these whole classes of bugs, not just the individual instances.
+
+## Extraction is parsing, and parsing is attack surface
+
+`tar.x()` looks like a utility call, but it's really **a parser for a small language written by a stranger**, and every part of it is open to that stranger: locks, counters, framing, codec choice, and the promise you're awaiting. **Assume the input is hostile. Make sure every path through your code ends in either "done" or a catchable error, and never let a hang go unnoticed.**
+
+---
+
+_Want KLUE to read your parsers, extractors and upload pipelines this way? Book an engagement at [shellvoide.com/book](https://shellvoide.com/book), or reach us at [info@shellvoide.com](mailto:info@shellvoide.com)._
