@@ -1,0 +1,447 @@
+---
+title: 'Azure Managed Identities: And How They Can Act as an Attack Surface'
+summary: 'Managed identities remove passwords and keys from your code, but the credential does not disappear. It moves into the platform, where anything running on the resource can ask for it. In a hands-on lab, we attach a managed identity to an Azure VM, pull an access token from the Instance Metadata Service, read a private blob with it, then revoke the role and watch the same request fail. Along the way we look at what this means for an attacker who lands on that VM, and how to keep the blast radius small.'
+date: '2026-12-18'
+lastmod: '2026-12-18'
+authors: ['appsec-research']
+tags:
+  [
+    'shellvoide-blog',
+    'azure',
+    'managed-identities',
+    'cloud-security',
+    'entra-id',
+    'imds',
+    'azure-storage',
+    'azure-rbac',
+    'least-privilege',
+    'lateral-movement',
+  ]
+draft: false
+layout: PostSimple
+canonicalUrl: 'https://shellvoide.com/blog/azure-managed-identities-attack-surface'
+---
+
+Every application that talks to a cloud service has to prove who it is. For years the usual answer was a secret: a storage account key in a config file, a connection string in an environment variable, a client secret pasted into a pipeline. Every one of those secrets is a liability. They get committed to Git, copied into wikis and left in old container images. They rarely get rotated. And whoever finds one gets everything it unlocks, from anywhere in the world.
+
+**Azure managed identities** were built to fix this. Instead of storing a credential, your VM, App Service or Function gets an identity in Microsoft Entra ID that Azure manages for you. When the code needs Azure Storage or Key Vault, it asks the platform for a short-lived access token. There is no password in the code, nothing to rotate and nothing to leak in a commit.
+
+That is a genuine improvement. But it is worth being precise about what changed. **The credential did not disappear. It moved.** It now sits behind a local endpoint on the resource, and that endpoint hands tokens to whoever asks from inside the machine. An attacker who gets code running on that VM does not need to find your secrets. They can simply ask Azure for a token, exactly as your application does.
+
+In this post we build a small lab to show this end to end. We attach a managed identity to a Windows VM, grant it read access to a private blob container, request a token from inside the VM and read a confidential file with it. Then we remove the permission, run the same request again and watch it fail. Finally, we look at the attacker's view and the controls that keep this from turning into a breach.
+
+> [!WARNING]
+> Everything shown here was performed in a lab subscription we own. Only run these steps against Azure resources you are authorized to test.
+
+## Understanding Azure Managed Identities and Their Types
+
+A managed identity is a special kind of **service principal** in Microsoft Entra ID (formerly Azure AD). Like any service principal, it can be granted Azure roles, and services that support Entra authentication accept its tokens. The difference is who holds the credential. With a normal app registration, you create a client secret or certificate and store it somewhere. With a managed identity, Azure creates and rotates the credential itself and you never see it. Your code only ever sees short-lived access tokens.
+
+There are two types:
+
+| Property           | System-assigned                      | User-assigned                                   |
+| ------------------ | ------------------------------------ | ----------------------------------------------- |
+| Created as         | A toggle on one resource             | A standalone Azure resource                     |
+| Lifecycle          | Deleted with the resource            | Independent; you delete it yourself             |
+| Sharing            | One resource only                    | Can be attached to many resources               |
+| Security trade-off | Blast radius limited to one resource | Compromise of any one resource exposes them all |
+
+A **system-assigned** identity is switched on for a single resource and dies with it. A **user-assigned** identity is created on its own and can be attached to many resources at once. That is convenient, because you grant roles once and reuse the identity everywhere. It also means every resource carrying it can use **all** of its permissions. We use a user-assigned identity in the lab, and we named it `shared-app-ID` on purpose.
+
+One more point before we build anything. A managed identity on its own grants nothing. What it can reach depends entirely on the **Azure role assignments** you give it. That decides both how useful the identity is to your application and how useful it is to an attacker.
+
+## Lab Setup
+
+| Component              | Name in our lab              | Purpose                                     |
+| ---------------------- | ---------------------------- | ------------------------------------------- |
+| User-assigned identity | `shared-app-ID` (`rg_MI`)    | The identity the VM will use                |
+| Virtual machine        | `vm-MI` (Windows)            | The workload, later treated as compromised  |
+| Storage account        | `storage4985642`             | Hosts the data, anonymous access disabled   |
+| Container and blob     | `test-data/confidential.txt` | The private file we try to read             |
+| Role assignment        | Storage Blob Data Reader     | Grants the identity read access to the data |
+
+### Step 1: Create the user-assigned managed identity
+
+In the Azure portal, open **Managed Identities** and click **Create**.
+
+![Managed Identities blade with no identities yet](/static/images/azure-managed-identities/image.png)
+
+We created `shared-app-ID` in the `rg_MI` resource group, in the same region as the VM.
+
+![Deployment details showing the shared-app-ID managed identity created](/static/images/azure-managed-identities/image-1.png)
+
+### Step 2: Prepare the virtual machine
+
+Our VM, `vm-MI`, is a standard Windows VM in Korea Central. Nothing special is needed on the VM itself: every Azure VM can reach the metadata service we use later.
+
+![The vm-MI Windows virtual machine in a running state](/static/images/azure-managed-identities/image-2.png)
+
+### Step 3: Attach the identity to the VM
+
+On the VM, open **Security -> Identity**.
+
+![VM menu with Security and Identity highlighted](/static/images/azure-managed-identities/image-4.png)
+
+Switch to the **User assigned** tab and click **Add**.
+
+![User assigned tab on the VM Identity page with the Add button highlighted](/static/images/azure-managed-identities/image-7.png)
+
+Pick `shared-app-ID` from the list and add it.
+
+![Add user assigned managed identity panel with shared-app-ID selected](/static/images/azure-managed-identities/image-8.png)
+
+The identity's overview shows two values worth noting. The **Client ID** selects this identity when requesting tokens. The **Object (principal) ID** is how it appears in role assignments and logs.
+
+![shared-app-ID overview page showing the client ID and object ID fields](/static/images/azure-managed-identities/image-9.png)
+
+### Step 4: Create a private container and upload test data
+
+In the storage account, go to **Data storage -> Containers** and add a container named `test-data`. Anonymous access is disabled on this account, so the access level is locked to **Private**.
+
+![Creating the test-data container with anonymous access set to private](/static/images/azure-managed-identities/image-10.png)
+
+Upload a small text file called `confidential.txt`.
+
+![The test-data container holding confidential.txt](/static/images/azure-managed-identities/image-11.png)
+
+Then confirm the container is still private.
+
+![Change access level dialog confirming private access with no anonymous access](/static/images/azure-managed-identities/image-12.png)
+
+> [!IMPORTANT]
+> Keep anonymous access private. We want to prove that access is granted through the managed identity, not through a publicly accessible file. If the blob were public, our requests would succeed with or without a token and the demonstration would prove nothing.
+
+### Step 5: Grant the identity read access
+
+On the `test-data` container, open **Access Control (IAM) -> Add -> Add role assignment**.
+
+![Container Access Control page with Add role assignment highlighted](/static/images/azure-managed-identities/image-13.png)
+
+Search for **Storage Blob Data Reader**, select it and click **Next**.
+
+![Add role assignment page with Storage Blob Data Reader selected](/static/images/azure-managed-identities/image-14.png)
+
+Under **Assign access to**, choose **Managed identity**, click **Select members** and pick `shared-app-ID`.
+
+![Selecting the shared-app-ID managed identity as the role member](/static/images/azure-managed-identities/image-15.png)
+
+After **Review + assign**, the identity holds Storage Blob Data Reader on **This resource**, the `test-data` container.
+
+![test-data role assignments showing shared-app-ID as Storage Blob Data Reader](/static/images/azure-managed-identities/image-16.png)
+
+**Why this role?** Storage Blob Data Reader lets the identity list blobs, read blob contents and access only the container data it is scoped to. It does **not** allow uploading, modifying or deleting blobs, which keeps the demonstration aligned with least privilege. As we will see, "read-only" can still mean "read everything that matters".
+
+> [!NOTE]
+> Azure separates the **control plane** (managing resources, such as creating a storage account) from the **data plane** (working with the data inside them, such as reading a blob). Owner and Contributor are control-plane roles. Reading blobs with an Entra token needs a data-plane role such as Storage Blob Data Reader.
+
+## Understanding the Attack Surface: IMDS
+
+How does code on the VM get a token when there is no secret on disk? Every Azure VM can reach the **Azure Instance Metadata Service (IMDS)**, a REST endpoint at the fixed, non-routable address `169.254.169.254`. It is only reachable from inside the VM, and the Azure host answers on the platform's behalf. IMDS serves two things: **instance metadata** about the VM (name, size, region, network, tags) and **access tokens** for whichever managed identity is attached.
+
+Azure's SDKs, `az login --identity` and `Connect-AzAccount -Identity` all use IMDS under the hood. Calling it directly is exactly what those tools do.
+
+![Managed identity authentication flow from an Azure VM through IMDS to Microsoft Entra ID and Azure Key Vault](/static/images/azure-managed-identities/azure-managed-identity.png)
+
+### Talking to IMDS
+
+From PowerShell on `vm-MI`, we first confirmed IMDS was reachable by asking for instance metadata:
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://169.254.169.254/metadata/instance?api-version=2021-02-01" `
+  -Headers @{Metadata="true"}
+```
+
+![PowerShell output from the IMDS instance metadata endpoint showing compute details](/static/images/azure-managed-identities/image-17.png)
+
+Note the `Metadata: true` header. IMDS rejects requests without it, and also rejects requests carrying `X-Forwarded-For`. Both rules exist to blunt **server-side request forgery (SSRF)**: a simple SSRF bug that only controls a URL usually cannot add custom headers.
+
+Now note what is missing: **authentication**. No key, no password, no certificate. Any process that can open a connection to `169.254.169.254` gets an answer, whether it is your application, a scheduled task or an attacker's payload.
+
+### Requesting a managed identity token
+
+We asked the token endpoint for a token for Azure Storage, passing the identity's client ID:
+
+```powershell
+$clientId = "<CLIENT-ID>"
+
+$response = Invoke-RestMethod `
+  -Method GET `
+  -Uri "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/&client_id=$clientId" `
+  -Headers @{Metadata="true"}
+
+Write-Host "Token successfully acquired!"
+```
+
+![PowerShell requesting a managed identity token from IMDS](/static/images/azure-managed-identities/image-18.png)
+
+| Parameter     | Value                        | Meaning                                                             |
+| ------------- | ---------------------------- | ------------------------------------------------------------------- |
+| `api-version` | `2018-02-01`                 | Version of the IMDS identity API                                    |
+| `resource`    | `https://storage.azure.com/` | The **audience**: which service the token is for                    |
+| `client_id`   | The identity's client ID     | Which user-assigned identity to use, when more than one is attached |
+
+Behind the scenes, IMDS uses the credential Azure holds for the identity, gets a token from Entra ID and returns it as JSON. We never touched a secret.
+
+### Checking the token without exposing it
+
+A token is a credential, so we never print it. Two harmless fields confirm the request worked:
+
+```powershell
+$response.token_type
+$response.expires_in
+```
+
+`token_type` is `Bearer`. A **bearer token** lets whoever holds it authenticate to the intended service, within its permissions and until it expires. The service checks that the token is valid, not who is presenting it. `expires_in` is the number of seconds until expiry, as reported when the token was issued. Managed identity tokens are relatively long-lived, commonly valid for up to around 24 hours.
+
+To see what the token says about itself, you can decode the middle part of the JWT without printing the token:
+
+```powershell
+$payload = $response.access_token.Split('.')[1].Replace('-', '+').Replace('_', '/')
+switch ($payload.Length % 4) { 2 { $payload += '==' } 3 { $payload += '=' } }
+$claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+$claims | Select-Object aud, oid, xms_mirid, exp
+```
+
+`aud` is the audience, `oid` is the identity's object ID and `xms_mirid` is the managed identity's Azure resource ID. Nothing in the token ties it to `vm-MI` as a machine. It identifies the **identity**, not the computer that asked for it.
+
+### The trust model
+
+Put together, the flow is:
+
+1. A process on the VM sends `GET 169.254.169.254/...token` with `Metadata: true`.
+2. IMDS fetches a token from Entra ID for the attached identity and returns it.
+3. The process calls Azure Storage with `Authorization: Bearer <token>`.
+4. Storage checks the token is valid and that the identity holds a role on the target. It returns the data or a 403.
+
+At no point does the platform ask **which process** is calling. The trust boundary is the VM itself: if you are inside, you are trusted. That is the attack surface in one sentence.
+
+## Accessing Private Azure Blob Storage
+
+With a token in hand, we call the Azure Storage REST API the way an application would.
+
+### Preparing the request
+
+```powershell
+$storageAccount = "storage4985642"
+$container      = "test-data"
+
+$headers = @{
+    Authorization  = "Bearer $($response.access_token)"
+    "x-ms-version" = "2023-11-03"
+    "x-ms-date"    = [DateTime]::UtcNow.ToString("R")
+}
+```
+
+- **`Authorization`** carries the token obtained through IMDS. This is how Azure Storage receives our credential.
+- **`x-ms-version`** sets the Storage REST API version. It is mandatory for Entra (OAuth) requests and must be `2017-11-09` or later.
+- **`x-ms-date`** stamps the request with the current UTC time. It is required for Shared Key requests and harmless here.
+
+### Listing the blobs
+
+```powershell
+$url = "https://$storageAccount.blob.core.windows.net/${container}?restype=container&comp=list"
+
+$raw = (Invoke-WebRequest -Uri $url -Headers $headers -Method GET -UseBasicParsing).Content
+Write-Output $raw
+```
+
+The response lists every blob the identity can see (trimmed):
+
+```xml
+<EnumerationResults ServiceEndpoint="https://storage4985642.blob.core.windows.net/" ContainerName="test-data">
+  <Blobs>
+    <Blob>
+      <Name>confidential.txt</Name>
+      <Properties>
+        <Content-Length>293</Content-Length>
+        <Content-Type>text/plain</Content-Type>
+      </Properties>
+    </Blob>
+  </Blobs>
+</EnumerationResults>
+```
+
+For an attacker, this is reconnaissance: with no prior knowledge, they now have file names, sizes and types to choose from.
+
+> [!TIP]
+> Two PowerShell gotchas. First, write `${container}` with braces when a `?` follows it. PowerShell allows `?` in variable names, so `"$container?restype=..."` breaks the URL. Second, Azure Storage prefixes its XML with a byte order mark (the `ï»¿` in raw output), so Windows PowerShell's `Invoke-RestMethod` may return a plain string instead of an XML object. Reading `.Content` from `Invoke-WebRequest` avoids both.
+
+### Reading the confidential file
+
+```powershell
+$blobUrl  = "https://$storageAccount.blob.core.windows.net/${container}/confidential.txt"
+$response = Invoke-WebRequest -Uri $blobUrl -Headers $headers -Method GET -UseBasicParsing
+Write-Output $response.Content
+```
+
+![PowerShell output showing the contents of confidential.txt read with the managed identity token](/static/images/azure-managed-identities/image-20.png)
+
+The private file comes back in full. We read it from a storage account with anonymous access disabled, using no storage key, no SAS token, no connection string and no password. A secret scanner run against the VM's disk would have found nothing to suggest this was possible. The only thing that made it work was that the VM carries an identity, and the identity carries a role.
+
+### The negative test: revoking the role
+
+A demonstration is only convincing if it can also fail. To prove the access came from the identity's role assignment, we removed the permission and tried again.
+
+First we checked where the access came from. The container's IAM page showed **two** Storage Blob Data Reader assignments for `shared-app-ID`: one on the container itself and one inherited from the **parent** storage account.
+
+![test-data container showing two Storage Blob Data Reader assignments for shared-app-ID, one inherited from the parent](/static/images/azure-managed-identities/image-21.png)
+
+The account-level one had been added during testing:
+
+![Storage account Access Control page showing shared-app-ID as Storage Blob Data Reader at account scope](/static/images/azure-managed-identities/image-19.png)
+
+Azure RBAC is **inherited downward**. Removing only the container assignment would have changed nothing, because the account-level one still applied. It is also a neat example of scope creep: that single account-level assignment quietly gave the identity read access to **every** container in the account.
+
+We removed both. The storage account no longer listed Storage Blob Data Reader at all, and the portal confirmed both removals.
+
+![Storage account role assignments after removal, with only Owner and Contributor remaining](/static/images/azure-managed-identities/image-23.png)
+
+![Portal notifications confirming shared-app-ID was removed as Storage Blob Data Reader at both scopes](/static/images/azure-managed-identities/image-24.png)
+
+Then, on the VM, we requested a **fresh** token and repeated the read:
+
+```powershell
+$imdsUrl = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/"
+# With more than one user-assigned identity attached, append &client_id=<CLIENT-ID>
+
+$tokenResponse = Invoke-RestMethod -Uri $imdsUrl -Headers @{ Metadata = "true" }
+
+$headers = @{
+    "Authorization" = "Bearer $($tokenResponse.access_token)"
+    "x-ms-date"     = [DateTime]::UtcNow.ToString("R")
+    "x-ms-version"  = "2021-08-06"
+}
+
+$blobUrl = "https://storage4985642.blob.core.windows.net/test-data/confidential.txt"
+Invoke-RestMethod -Uri $blobUrl -Headers $headers -Method GET
+```
+
+![PowerShell showing an AuthorizationPermissionMismatch error when reading the blob after the role was removed](/static/images/azure-managed-identities/image-22.png)
+
+This time Azure Storage refused with `AuthorizationPermissionMismatch: This request is not authorized to perform this operation using this permission.`
+
+Two details are worth noticing.
+
+**The token request still succeeded.** The identity is still attached to the VM, so IMDS issued a new token. Authentication worked: Storage accepted that the caller was `shared-app-ID`. What failed was **authorization**, because the identity no longer held any role allowing it to read blobs. A managed identity's power comes entirely from its role assignments. Without them, the token is a valid ID card that opens no doors.
+
+**We did not pass a client ID.** When a VM has exactly one user-assigned identity and no system-assigned one, IMDS uses it by default. An attacker on such a VM does not even need to look up the client ID.
+
+Had we **detached** the identity from the VM instead, the request to IMDS itself would have failed, because there would be no identity to issue a token for. That is a different failure at a different layer, and worth recognizing during an investigation.
+
+## What Does This Mean From an Attacker's Perspective?
+
+Now imagine `vm-MI` is a web server compromised through an unpatched vulnerability, a stolen RDP password or a malicious package. What does the managed identity give the attacker?
+
+### The only prerequisite is a foothold
+
+The attacker needs no secret (there is none on disk), no exploit against Azure (IMDS works as designed), no admin rights on the VM (any process can call IMDS) and, in the common single-identity setup, not even the client ID. Code execution or the ability to make HTTP requests from inside the VM is enough. The managed identity turns a compromised workload into an authenticated Azure principal. MITRE ATT&CK tracks this as [T1552.005, Cloud Instance Metadata API](https://attack.mitre.org/techniques/T1552/005/).
+
+SSRF is the other route. The `Metadata: true` requirement blocks the simplest SSRF bugs, but not features that let the attacker set request headers, such as webhook testers or "fetch this URL" tools, or a misconfigured reverse proxy.
+
+### The attacker chooses the audience
+
+The `resource` parameter is the caller's choice. From the same VM, an attacker can request tokens for Key Vault (`https://vault.azure.net`), Azure Resource Manager (`https://management.azure.com/`) or Microsoft Graph (`https://graph.microsoft.com/`). Each token only works where the identity holds a role, but the attacker does not need to know the roles in advance. They can simply try. A natural first step is asking Resource Manager what the identity can see:
+
+```powershell
+$arm = Invoke-RestMethod -Headers @{ Metadata = "true" } `
+  -Uri "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/"
+
+Invoke-RestMethod -Headers @{ Authorization = "Bearer $($arm.access_token)" } `
+  -Uri "https://management.azure.com/subscriptions?api-version=2022-12-01"
+```
+
+Our lab identity only holds a data-plane role on one container, so there is little to find. In real environments, managed identities often hold Reader or Contributor at resource group or subscription scope, because that was the quickest way to make a deployment work. Reader maps out the environment. Contributor lets the attacker change it.
+
+### Blast radius equals role assignments
+
+| Role held by the identity          | What an attacker on the VM can do                                          |
+| ---------------------------------- | -------------------------------------------------------------------------- |
+| Storage Blob Data Reader           | Read every blob in scope, as in our lab                                    |
+| Storage Blob Data Contributor      | Overwrite and delete data, or plant files other systems consume            |
+| Key Vault Secrets User             | Read secrets, which often include **other** credentials                    |
+| Contributor on a resource group    | Run commands on other VMs through Run Command and use **their** identities |
+| Owner or User Access Administrator | Grant roles to the attacker's own identities for persistent access         |
+
+The last three rows are how this becomes **lateral movement**. A Contributor can execute code on another VM, then request tokens for that VM's identity, which may have broader permissions. The attacker moves through the environment by chaining identities, without stealing a single password.
+
+**Shared identities share the risk.** If `shared-app-ID` is attached to both a hardened production API and a forgotten test VM, compromising the test VM yields the production permissions. With user-assigned identities, a resource's real security level is that of the **weakest** resource carrying the same identity.
+
+### The token travels
+
+A bearer token is not bound to `vm-MI`. The attacker can copy it to their own machine and call Azure Storage from there. Unless the storage account restricts network access, it works from anywhere until it expires.
+
+Even "read-only" roles can stretch that window. Storage Blob Data Reader includes permission to request a **user delegation key**, which can sign a user delegation SAS URL valid for up to seven days. That SAS stays bounded by the identity's permissions and dies if the role is removed or the account's delegation keys are revoked, but it lets the attacker keep access without returning to the VM.
+
+### Why this is hard to spot
+
+To the logs, nothing unusual happened: the expected identity, often from the expected VM, read from the expected storage account. There was no failed login. Managed identity sign-ins appear in Entra ID's sign-in logs under their own category, but they look the same whether the caller was your application or an attacker. And Conditional Access for workload identities covers service principals, not managed identities, so you cannot require "only from this network" at the identity provider.
+
+## Security Implications and Mitigations
+
+None of this means managed identities are a bad idea. A leaked storage key works from anywhere, forever, until someone rotates it. A managed identity requires the attacker to first compromise a specific resource, and its tokens expire. The goal is to treat managed identities as what they are: **privileged credentials attached to a machine**.
+
+### 1. Least privilege, at the narrowest scope
+
+Since the blast radius equals the role assignments, keep them small. Prefer data-plane roles over Contributor. Scope to a container rather than an account, and a resource group rather than a subscription. Our lab showed how one account-level assignment silently widened access. Avoid Owner, Contributor and User Access Administrator on managed identities unless there is a reviewed reason. Audit what an identity can do, inherited assignments included:
+
+```bash
+az role assignment list --assignee <managed-identity-object-id> --all --include-inherited --output table
+```
+
+### 2. Share user-assigned identities deliberately
+
+Share an identity only between resources with the same trust level and purpose, and never between production and test. When a workload is the only consumer of its access, a system-assigned identity is the safer default, because its permissions die with the resource.
+
+### 3. Harden the workload
+
+The identity is only as safe as the machine carrying it. Patch the OS and applications. Keep RDP and SSH off the internet and use Azure Bastion or just-in-time access. Run Defender for Cloud or equivalent endpoint protection. In any feature that fetches URLs, block link-local addresses such as `169.254.169.254` and never let users control outbound headers.
+
+### 4. Restrict who can reach IMDS on the host
+
+By default every process can call IMDS. On Linux, a host firewall can limit it to specific users:
+
+```bash
+# Allow root (Azure guest agent) and the app's service account (UID 1001); drop everyone else
+sudo iptables -A OUTPUT -d 169.254.169.254 -m owner --uid-owner 0    -j ACCEPT
+sudo iptables -A OUTPUT -d 169.254.169.254 -m owner --uid-owner 1001 -j ACCEPT
+sudo iptables -A OUTPUT -d 169.254.169.254 -j DROP
+```
+
+An attacker with root can remove these rules, but a web shell running as `www-data` can no longer mint tokens. Azure is also rolling out the **Metadata Security Protocol (MSP)**, which adds authentication and allow-list rules for IMDS through the Guest Proxy Agent. Check Microsoft's documentation for availability on your OS and region.
+
+### 5. Limit where stolen tokens work
+
+Put storage accounts and key vaults behind **private endpoints**, or restrict their firewalls to the networks that need them. A token copied to an attacker's laptop then fails at the network layer. Also disable **Shared Key** authorization where possible, so every request uses Entra ID and is attributable to an identity. Our container page still showed "Authentication method: Access key", meaning the portal itself was using the account key.
+
+```bash
+az storage account update --name <storage-account> --resource-group <resource-group> \
+  --allow-shared-key-access false --default-action Deny
+```
+
+> [!NOTE]
+> Test before rolling out. Disabling Shared Key breaks anything using account keys or Shared Key SAS, and `--default-action Deny` blocks all traffic you have not explicitly allowed.
+
+### 6. Monitor identity use, not just sign-in
+
+Since the requests look legitimate, look for unusual patterns. Send Storage and Key Vault diagnostic logs to your SIEM. Watch managed identity sign-ins for audiences an identity never normally uses, such as a storage-only identity suddenly requesting Resource Manager tokens. Alert on new role assignments to managed identities in the Activity Log, and enable Defender for Storage. A good starting query flags a managed identity's blob requests from unexpected IP addresses, which is what token replay looks like:
+
+```kusto
+StorageBlobLogs
+| where AuthenticationType == "OAuth"
+| where RequesterObjectId == "<managed-identity-object-id>"
+| summarize Requests = count(), DistinctBlobs = dcount(Uri)
+    by CallerIpAddress, OperationName, bin(TimeGenerated, 1h)
+```
+
+### 7. Know how to revoke quickly
+
+If a workload is compromised, act at the authorization layer, as in our negative test. Remove the identity's role assignments at **every** scope; our lab needed two removals, not one. Detach the identity so no new tokens are issued, and revoke user delegation keys if it had blob access. Expect some delay: role changes can take minutes to apply. If access came through **group membership**, it may last until existing tokens expire, up to about 24 hours. That is one more reason to assign roles to managed identities directly.
+
+## Conclusion
+
+Managed identities take long-lived secrets out of code, and that alone removes one of the most common causes of cloud breaches. But they do not remove the credential. They move it behind the Instance Metadata Service, where any code on the resource can request a token with one unauthenticated HTTP call.
+
+Our lab made that concrete. With no secret on disk, we requested a token, listed a private container and read a confidential file. Then we removed the role assignments, and the same identity, with a perfectly valid token, was denied. The access never came from the VM or the token. It came from the **role assignment**.
+
+So grant managed identities as little as possible, at the narrowest scope, on workloads you keep hardened, and watch how they are used. If an attacker ever lands on that machine, they inherit everything the identity can reach.
