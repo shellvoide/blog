@@ -1,0 +1,166 @@
+---
+title: "2026 in Review: Shellvoide's Security Research and Discoveries"
+summary: 'A look back at our 2026 research: 51 vulnerability reports, 41 confirmed vulnerabilities across 16 open-source projects, 26 assigned CVEs, and four one-click findings in TikTok and Snapchat. We also cover the patterns that kept coming up, the attack graphs we added to KLUE this year, and what we think security teams should change in 2027.'
+date: '2026-12-25'
+lastmod: '2026-12-25'
+authors: ['default']
+tags:
+  [
+    'shellvoide-blog',
+    'year-in-review',
+    'vulnerability-research',
+    'cve',
+    'coordinated-disclosure',
+    'open-source-security',
+    'klue',
+    'ai-pentesting',
+    'attack-graphs',
+    'appsec',
+  ]
+images: ['/static/images/2026-in-review/klue-pentest-overview.png']
+draft: false
+layout: PostSimple
+canonicalUrl: 'https://shellvoide.com/blog/2026-in-review-shellvoide-security-research'
+---
+
+As 2026 comes to a close, it is a good moment to stop and look back at the year. We grew, we learned a lot, and we spent most of it doing the work we care about most: finding vulnerabilities before attackers do and helping maintainers fix them.
+
+Our tagline is _Bridging the Voids in Security_. In practice, that means looking at the gaps between components. One library trusts its input. Another assumes the first one already checked it. An identity provider vouches for a claim nobody verified. Almost every finding we reported this year sat in one of those gaps.
+
+This post walks through the year with real numbers. We cover what we reported, what was confirmed and what was not, the bugs that mattered most, and what we changed in KLUE along the way.
+
+> [!NOTE]
+> Every figure in this post comes from our internal disclosure log and the public advisories listed on our [Research & Advisories](/research-advisories) page. CVSS scores come from the advisories the maintainers published, not from our own estimates.
+
+## The Year in Numbers
+
+Before the stories, here is the scoreboard. We reported vulnerabilities to open-source maintainers and vendors through private advisories and bug bounty programs. Not all of them landed. We want to show the full picture, because a year-in-review that only counts the wins is not much use to anyone.
+
+![Disclosure outcomes donut chart: 51 total reports, 32 validated by the maintainer, 9 validated with CVE assignment pending, 10 duplicates](/static/images/2026-in-review/report-outcomes.png)
+
+Taken together, the validated reports add up to:
+
+- **41 confirmed, unique vulnerabilities**
+- across **16 open-source projects**
+- in **6 ecosystems**: npm, PyPI, PHP, Go, Java and Rust
+- with **26 CVE IDs** assigned so far and more waiting for assignment
+
+The ten duplicates are worth a word. Popular projects like LiteLLM, Spotify Backstage, the Vercel AI SDK and Axios attract a lot of researchers. A duplicate means someone else reached the same bug first, and that the area was worth looking at. We also had one finding in Microsoft's Azurite storage emulator rejected. We count both, because honest numbers matter more than impressive ones.
+
+## Vulnerability Research and Findings
+
+### What we found
+
+The chart below groups our 41 confirmed vulnerabilities by type. Some reports could fit more than one category. A Composer bug, for example, writes files outside its directory _and_ could lead to code execution. In those cases we classified the report by the **main impact stated in the advisory**, so each vulnerability is counted once.
+
+![Bar chart of 41 confirmed vulnerabilities by type: code execution 9, denial of service 7, privilege escalation and access-control bypass 4, authentication bypass 4, credential leakage 3, account takeover 2, arbitrary file write 2, XSS 2, SSRF 2, SQL injection 1, CSRF 1, other 4](/static/images/2026-in-review/vulnerability-types.png)
+
+Two things stand out. Code execution is the largest category, with denial of service close behind. And nearly a third of all findings (13 of 41) are about **identity and authorization**: authentication bypass, account takeover, privilege escalation and leaked credentials. That is where most of the serious bugs were this year.
+
+### How severe were they?
+
+Of the 26 CVEs assigned, 20 come with a CVSS score in a published advisory. The other six (four in node-tar, two in follow-redirects) were published without a numeric score. We left them out of this chart rather than guess.
+
+{/* NO GRAPH CHANGE (cve-severity.png): the SiYuan and MCP Rust SDK findings have no CVE ID yet, so the 20 scored CVEs stay the same. */}
+
+![Donut chart of 20 scored CVEs by CVSS severity: 1 critical, 15 high, 4 medium](/static/images/2026-in-review/cve-severity.png)
+
+Sixteen of the twenty scored CVEs are High or Critical. The advisories still waiting for a CVE ID follow the same pattern: the published Composer, NocoDB and AsyncSSH advisories score between 6.5 and 8.8.
+
+### The stories behind the numbers
+
+Numbers only tell part of it. These are the findings we think had the most impact and taught us the most.
+
+**A DNS admin panel that handed out code execution.** Our [Poweradmin research](/poweradmin-seven-security-findings) produced seven CVEs, including the year's only Critical: **CVE-2026-120711** (CVSS 9.9). A low-privileged tenant could inject a LUA record through the zone metadata editor and run code on the DNS server itself. The rest of the set showed a pattern we kept seeing all year. Defaults that should fail closed failed open instead. SSO auto-provisioning granted Administrator when the default template could not be found. A function literally named `getMinimalPermissionTemplateId()` resolved to Administrator. And OIDC/SAML account linking trusted an unverified email claim, which allowed takeover of a local admin account.
+
+**Six CVEs in 163 minutes.** In June, KLUE, our autonomous pentesting agent, ran against YesWiki, a mature open-source wiki. It came back with six CVE-assigned vulnerabilities: a template injection that reached a shell, a second-order SQL injection, an unauthenticated signature-verification bypass, an SSRF, and two reflected XSS. We published the [full reasoning trace](/klue-autonomous-pentest-six-cves). The point was not that an AI found bugs. It was that the reasoning could be read, checked and repeated by a human.
+
+**When a data file becomes code.** Several of the year's code-execution bugs share one root cause: a file that looks like data is treated as instructions. In [Composer](/composer-lockfile-rce-token-leak-zip-slip), a value loaded from `composer.lock` could run arbitrary commands even with plugins and scripts turned off. In [Hydra](/hydra-untrusted-config-rce), a malicious logging config, and separately a `timeit`/`pickle` chain around the `instantiate()` blocklist, both led to code execution. In TinaCMS, JavaScript frontmatter brought back an earlier code-execution bug as a regression. Lockfiles, config files and frontmatter get committed, shared and pulled from strangers every day. That makes them supply-chain attack surface.
+
+**When XSS runs on the desktop.** On a website, XSS usually means a stolen session. In a desktop app, it can mean code running on the user's machine. We reported three issues in SiYuan, an open-source note-taking and knowledge-management app. In the first, block attributes named after event handlers became live DOM event handlers, so a stored XSS in a note became remote code execution on the desktop. In the second, the AI agent chat panel rendered the assistant's final message as unsanitised HTML, turning the model's output into DOM XSS and code execution. That one deserves attention well beyond SiYuan. As AI features spread into everyday software, model output has to be treated as untrusted input, just like anything a user types. The third issue was a publish-password lockout bypass: the lockout relied on a cookie the client could compute for itself, which left an earlier fix incomplete.
+
+**Small libraries, wide reach.** Some of our most important work went into libraries most developers never think about. [follow-redirects](/follow-redirects-credential-header-leaks) sometimes forwarded `Authorization` and `Cookie` headers to a different origin after a redirect (two CVEs). [Axios](/axios-prototype-pollution-method-gadget) had a prototype-pollution gadget that could turn a harmless `GET` into a `DELETE`. [node-tar](/node-tar-archive-extraction-attack-surface) had four CVEs, covering silent extraction deadlocks, forged PAX headers and a crash from a 4-byte zstd header. [kin-openapi](/kin-openapi-three-dos-bugs) had three ways to crash a Go service, one of them an incomplete fix for an earlier advisory. None of these are flashy. But a bug in a dependency like these spreads into every application that uses it.
+
+**Trusting the wrong party.** The [NocoDB finding](/nocodb-oauth-token-session-confusion) let a scoped OAuth access token act as a full first-party session. In pgx, a rogue or man-in-the-middle PostgreSQL server could skip the client's `require_auth` and channel-binding checks simply by never sending `AuthenticationOk`. In [AsyncSSH](/asyncssh-security-flaw-file-downloads-attack-vector), a malicious SFTP server could write files outside the download directory. And in the official Rust SDK for the Model Context Protocol, the SSRF guard on OAuth metadata URLs checked the hostname as a string, not the address it resolved to. A malicious MCP server could hand the client a hostname that resolves to an internal address, and the client would fetch it. Each of these comes down to the same question: does the client verify what the other side says, or does it just believe it?
+
+All of these went through coordinated disclosure. Where fixes have shipped, the maintainers published advisories and users got patches. The full list, with links to each upstream advisory, is on our [Research & Advisories](/research-advisories) page.
+
+## High-Impact Security Findings
+
+Open-source work makes up most of our public record. But some of the year's most significant findings came from consumer platforms used by very large numbers of people.
+
+| Platform | Vulnerability         | User interaction | Impact                  |
+| -------- | --------------------- | ---------------- | ----------------------- |
+| TikTok   | Account takeover      | One click        | Full account compromise |
+| TikTok   | Remote code execution | One click        | Code execution          |
+| Snapchat | Account takeover      | One click        | Full account compromise |
+
+Each finding needed only a single click from the victim. One-click bugs matter because the attack fits in a message. There is no long social-engineering setup, and the victim has nothing obvious to notice. On platforms this size, that turns a bug into a real risk for users. We are not publishing technical details in this post.
+
+Credit for this goes partly to KLUE. Building it this year expanded what our team could take on, from open-source code audits to large consumer platforms. KLUE handles the broad, repetitive coverage, so our researchers can spend their time on the exploit chains that need human judgment. A year ago, work at this scale would have been hard for a team our size.
+
+## New in KLUE: Attack Graphs You Can Read
+
+The most common question we get about AI-driven testing is simple: _**how do I know it is not making things up?**_ A list of findings does not answer that. You need to see where each finding came from, what the agent tried, and why it decided something was real.
+
+So this year we added **attack graphs** to KLUE across **pentests, vulnerability analysis, code audits and APK analysis**. Each finding now has a trail you can follow back to its origin. There are three views:
+
+- **All findings graph**: every target, objective, hypothesis, observation and finding from a run, on one map.
+- **Finding path graph**: the reasoning chain behind one finding, from the target, through the objective and hypothesis, to the observation that proved it.
+- **Chains graph**: how separate findings combine into a bigger attack, for example an XSS plus a token stored in an unsafe place.
+
+For **cloud audits**, we added a **risk mapping graph** that groups failed checks by service, resource and account. This makes it much easier to see where risk is concentrated in a large environment.
+
+The screenshots below come from a demo pentest against OWASP Juice Shop, a deliberately vulnerable application used for training and benchmarking.
+
+### Run overview
+
+![KLUE pentest overview showing a risk score of 100, 15 findings by severity, test coverage and linked findings](/static/images/2026-in-review/klue-pentest-overview.png)
+
+The overview summarises a 29-minute autonomous run: 15 confirmed findings, broken down into 3 critical, 3 high, 7 medium and 2 low. The linked-findings panel on the right shows that four separate issues combine into a single chained impact.
+
+### Chains graph
+
+![KLUE chains graph linking DOM XSS, a JWT in localStorage, an IDOR and an unauthenticated config endpoint into one chain](/static/images/2026-in-review/klue-chains-graph.png)
+
+This view shows how individual findings connect. Here, a DOM-based XSS, a JWT stored in `localStorage`, an IDOR on `/rest/basket/{id}` and an exposed admin config endpoint combine into one chain: steal the token, then act as the victim.
+
+### Finding path
+
+![KLUE finding path from target to objective to hypothesis, ending in a confirmed critical hardcoded JWT signing key finding](/static/images/2026-in-review/klue-finding-path.png)
+
+The finding path shows the agent's reasoning for a single result. It moved from the target to an authentication objective, formed a hypothesis, and proved a **hardcoded JWT signing key** that allows an authentication bypass and admin access. Along the way it recorded the observation that the public key was served at `/encryptionkeys/jwt.pub`.
+
+### Every finding, expanded
+
+![KLUE finding detail showing CWE-321, CVSS 9.8, the captured forged-token request and the admin data response](/static/images/2026-in-review/klue-finding-evidence.png)
+
+Each finding expands into its evidence: the CWE, CVSS score, endpoint, and the exact request and response captured during exploitation. The verification panel shows which evidence was actually captured, so a reviewer can tell a proven finding from one that still needs checking.
+
+![KLUE all-findings graph with a side panel describing an unauthenticated application-configuration endpoint leaking OAuth details](/static/images/2026-in-review/klue-all-findings-graph.png)
+
+Selecting any node in the all-findings graph opens its full record: severity, CWE, category, confidence, description and impact. This lets a reviewer move between the big picture and one specific issue without leaving the map.
+
+![KLUE objective node detail showing a proved SQL injection objective on the login endpoint](/static/images/2026-in-review/klue-objective-node.png)
+
+Objectives and hypotheses are clickable too. This one shows a proved SQL/NoSQL injection objective on `/rest/user/login`, with a note explaining why the card is on the graph at all.
+
+## What Security Teams Should Do in 2027
+
+Looking back at a year of findings, a few lessons stand out. They are less about any single bug and more about how defense needs to change.
+
+**Test continuously. The once-a-year pentest is dead.** Several of this year's bugs were regressions or incomplete fixes: the TinaCMS frontmatter issue, the kin-openapi nil-Items panics, the follow-redirects header stripping, the MCP Rust SDK's SSRF filter and SiYuan's publish-password lockout. Code changes every day, and so does your attack surface. A yearly snapshot will miss most of it. Testing has to happen on every release, not every audit cycle.
+
+**Understand capabilities of AI, before attackers use it against you.** We watched an agent find six CVEs in under three hours. Attackers have access to the same kind of tooling. Security teams should experiment with it now: see what it finds in your own code, understand what it gets wrong, and use it to build and check your defences. The teams that understand this tooling will defend better than the teams that only hear about it.
+
+**Move from reactive to proactive defense.** Most of this year's bugs were not exotic. They were fail-open defaults, unverified identity claims, and data files treated as code. These patterns can be found before shipping. Look for them in code review, add checks to CI for them, and make "fail closed" the default.
+
+**Think like an attacker, and map the paths.** The most dangerous issues we found were chains, not single bugs. A reflected XSS, a token kept in `localStorage` and an IDOR each look like separate tickets. Together they become a path from one click to another user's session and data. Defenders should model attacker paths through their systems the same way attackers do, and prioritise breaking the links that connect bugs, not just closing tickets one at a time.
+
+## Closing Thoughts
+
+Thank you to every maintainer who triaged our reports, and shipped fixes. Coordinated disclosure only works when both sides take it seriously, and this year most of them did.
+
+These challenges will keep growing. There will be more code, more AI agents and more connected systems, and with them new ways for things to break. Our ability to find these weaknesses before attackers do, and to help secure the systems people rely on, will keep growing with them.
+
+We will keep publishing what we find, with the evidence and the reasoning included. Here's to a safer 2027, and to bridging a few more voids.
